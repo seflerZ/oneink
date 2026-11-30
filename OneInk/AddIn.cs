@@ -1493,10 +1493,8 @@ namespace OneInk
         private System.Threading.Tasks.Task _annotationCaptureTask;
 
         // Deletes pile up in the OneNote host; track how many this session has done
-        // so the user can be warned to restart before the host becomes unstable.
+        // for diagnostics. Degradation itself is detected by per-delete timing.
         private static int _deletedInSession;
-        private static bool _restartHintShown;
-        private const int SessionDeleteWarnThreshold = 80;
 
         private sealed class AnnotationSnapshot
         {
@@ -1880,15 +1878,6 @@ namespace OneInk
             if (idsToDelete == null || idsToDelete.Count == 0)
                 return;
 
-            // The OneNote host degrades as deletes accumulate in a session (undo
-            // bookkeeping / memory). Warn once it has seen a lot, so the user can
-            // restart before it crashes mid-delete.
-            if (_deletedInSession >= SessionDeleteWarnThreshold && !_restartHintShown)
-            {
-                _restartHintShown = true;
-                ShowNoteMessage(Strings.RestartOneNoteHint);
-            }
-
             DeleteProgressForm progress = null;
             if (idsToDelete.Count >= 3)
             {
@@ -1907,18 +1896,24 @@ namespace OneInk
 
             int done = 0;
             int consecutiveFailures = 0;
+            int slowStreak = 0;
+            bool degradedAbort = false;
             var batchWatch = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 foreach (string objectId in idsToDelete)
                 {
+                    var itemWatch = System.Diagnostics.Stopwatch.StartNew();
                     try
                     {
                         OneNoteApplication.DeletePageContent(pageId, objectId);
                         consecutiveFailures = 0;
+                        itemWatch.Stop();
+                        done++;   // only count actual successes
                     }
                     catch (Exception ex)
                     {
+                        itemWatch.Stop();
                         consecutiveFailures++;
                         Log($"DeletePageContent failed for {objectId}: {ex.Message}");
                         if (consecutiveFailures >= 2)
@@ -1926,14 +1921,26 @@ namespace OneInk
                             Log("Deletes aborted: the OneNote host appears to be gone");
                             break;
                         }
+                        continue;
                     }
 
-                    done++;
                     try { progress?.SetProgress(done); } catch { }
 
-                    // Mass deletes stalled the host on ARM64. Pump the message loop,
-                    // and take a longer pause every ten objects so the host can catch
-                    // up (undo bookkeeping, repaint, background sync).
+                    // Circuit breaker: when single deletes suddenly take far longer,
+                    // the host is degrading and will soon drop the RPC channel. Stop
+                    // cleanly instead of letting it crash mid-batch.
+                    if (itemWatch.ElapsedMilliseconds > 500)
+                        slowStreak++;
+                    else
+                        slowStreak = 0;
+
+                    if (slowStreak >= 3)
+                    {
+                        Log($"Deletes aborted: {slowStreak} consecutive deletes over 500ms, host degrading");
+                        degradedAbort = true;
+                        break;
+                    }
+
                     System.Windows.Forms.Application.DoEvents();
 
                     if (done % 10 == 0)
@@ -1959,6 +1966,9 @@ namespace OneInk
 
             _deletedInSession += done;
             Log($"DeleteInkObjectsWithProgress: {done}/{idsToDelete.Count} deleted (session total {_deletedInSession})");
+
+            if (degradedAbort)
+                ShowNoteMessage(string.Format(Strings.DeletePausedHostDegrading, done, idsToDelete.Count));
         }
 
         /// <summary>

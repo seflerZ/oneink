@@ -76,6 +76,9 @@ namespace OneInk
         internal static string RestartOneNoteHint => IsChinese
             ? "本次 OneNote 会话已删除大量墨迹，继续操作可能让 OneNote 变得不稳定甚至崩溃。\n\n建议先保存（Ctrl+S）并重启 OneNote，再继续清理。"
             : "A large number of ink objects have been deleted in this OneNote session. Continuing may make OneNote unstable or crash.\n\nConsider saving (Ctrl+S) and restarting OneNote before deleting more.";
+        internal static string DeletePausedHostDegrading => IsChinese
+            ? "OneNote 响应明显变慢，已暂停删除以免崩溃。\n\n已删除 {0}/{1} 个。建议保存后重启 OneNote，再继续清理剩余部分。"
+            : "OneNote is slowing down; deletes were paused to avoid a crash.\n\nDeleted {0}/{1}. Save and restart OneNote, then clean up the rest.";
         internal static string DashedSuccess => IsChinese ? "已成功转换 {0} 个墨迹为虚线样式。" : "Converted {0} ink stroke(s) to dashed style.";
         internal static string PartialSelectionSplit => IsChinese
             ? "检测到只有一个墨迹容器，需要拆分后才能操作，是否拆分？"
