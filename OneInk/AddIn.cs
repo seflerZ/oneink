@@ -1941,11 +1941,11 @@ namespace OneInk
                         batchWatch.Stop();
                         Log($"DeleteInkObjectsWithProgress: {done}/{idsToDelete.Count} in {batchWatch.ElapsedMilliseconds}ms (last 10)");
                         batchWatch.Restart();
-                        System.Threading.Thread.Sleep(300);
+                        System.Threading.Thread.Sleep(100);
                     }
                     else
                     {
-                        System.Threading.Thread.Sleep(50);
+                        System.Threading.Thread.Sleep(5);
                     }
                 }
             }
