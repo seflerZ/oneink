@@ -1263,10 +1263,27 @@ namespace OneInk
                             idsToDelete.AddRange(colorObjectIds[selectedColor]);
                     }
 
+                    int deleteFailures = 0;
                     foreach (string objectId in idsToDelete)
                     {
-                        try { OneNoteApplication.DeletePageContent(pageId, objectId); }
-                        catch (Exception ex) { Log($"DeletePageContent failed for {objectId}: {ex.Message}"); }
+                        try
+                        {
+                            OneNoteApplication.DeletePageContent(pageId, objectId);
+                            deleteFailures = 0;
+                        }
+                        catch (Exception ex)
+                        {
+                            deleteFailures++;
+                            Log($"DeletePageContent failed for {objectId}: {ex.Message}");
+                            if (deleteFailures >= 2)
+                            {
+                                Log("Deletes aborted: the OneNote host appears to be gone");
+                                break;
+                            }
+                        }
+
+                        System.Windows.Forms.Application.DoEvents();
+                        System.Threading.Thread.Sleep(15);
                     }
                 }
             }
@@ -1463,10 +1480,27 @@ namespace OneInk
                         OneNoteApplication.UpdatePageContent(new XDocument(pageEl).ToString(SaveOptions.DisableFormatting));
                     }
 
+                    int deleteFailures = 0;
                     foreach (string objectId in idsToDelete)
                     {
-                        try { OneNoteApplication.DeletePageContent(pageId, objectId); }
-                        catch (Exception ex) { Log($"DeletePageContent failed for {objectId}: {ex.Message}"); }
+                        try
+                        {
+                            OneNoteApplication.DeletePageContent(pageId, objectId);
+                            deleteFailures = 0;
+                        }
+                        catch (Exception ex)
+                        {
+                            deleteFailures++;
+                            Log($"DeletePageContent failed for {objectId}: {ex.Message}");
+                            if (deleteFailures >= 2)
+                            {
+                                Log("Deletes aborted: the OneNote host appears to be gone");
+                                break;
+                            }
+                        }
+
+                        System.Windows.Forms.Application.DoEvents();
+                        System.Threading.Thread.Sleep(15);
                     }
 
                     Log($"SelectInkColor: erased {selectedColors.Count} color(s), rewrote {updatedInkElements.Count} ink(s), deleted {idsToDelete.Count} ink(s)");
@@ -1778,10 +1812,31 @@ namespace OneInk
                 OneNoteApplication.UpdatePageContent(new XDocument(pageEl).ToString(SaveOptions.DisableFormatting));
             }
 
+            int consecutiveDeletesFailed = 0;
             foreach (string objectId in idsToDelete)
             {
-                try { OneNoteApplication.DeletePageContent(pageId, objectId); }
-                catch (Exception ex) { Log($"EndAnnotation: delete failed for {objectId}: {ex.Message}"); }
+                try
+                {
+                    OneNoteApplication.DeletePageContent(pageId, objectId);
+                    consecutiveDeletesFailed = 0;
+                }
+                catch (Exception ex)
+                {
+                    consecutiveDeletesFailed++;
+                    Log($"EndAnnotation: delete failed for {objectId}: {ex.Message}");
+                    // RPC failures mean the OneNote host is gone; stop instead of
+                    // hammering it with the remaining deletes.
+                    if (consecutiveDeletesFailed >= 2)
+                    {
+                        Log("EndAnnotation: aborting deletes, the OneNote host appears to be gone");
+                        break;
+                    }
+                }
+
+                // Mass deletes stalled the host on ARM64 (26 objects took ~16s and
+                // then OneNote died). Let the message loop breathe between deletes.
+                System.Windows.Forms.Application.DoEvents();
+                System.Threading.Thread.Sleep(15);
             }
 
             _annotationSnapshot = null;
