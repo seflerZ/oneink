@@ -1567,6 +1567,7 @@ namespace OneInk
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             int captured = 0;
+            int consecutiveFailures = 0;
 
             foreach (string objectId in objectIds)
             {
@@ -1581,13 +1582,24 @@ namespace OneInk
                             snapshot.FingerprintsByObjectId[objectId] = InkDashedConverter.GetStrokeFingerprints(isf);
                             captured++;
                         }
+                        consecutiveFailures = 0;
                     }
                     finally
                     {
                         System.Runtime.InteropServices.Marshal.ReleaseComObject(app);
                     }
                 }
-                catch { }
+                catch
+                {
+                    // If the host stops answering (closed, crashed) every remaining read
+                    // would just wait for an RPC timeout, so give up early.
+                    consecutiveFailures++;
+                    if (consecutiveFailures >= 3)
+                    {
+                        Log("BeginAnnotation: background capture aborted, the OneNote host appears to be gone");
+                        break;
+                    }
+                }
             }
 
             watch.Stop();
@@ -1606,9 +1618,21 @@ namespace OneInk
             if (captureTask != null)
             {
                 var waitWatch = System.Diagnostics.Stopwatch.StartNew();
-                try { captureTask.Wait(TimeSpan.FromSeconds(30)); }
+                bool finished = false;
+                try { finished = captureTask.Wait(TimeSpan.FromSeconds(30)); }
                 catch { }
                 _annotationCaptureTask = null;
+
+                // If the host vanished the baseline is incomplete; comparing against it
+                // would be misleading, so drop the snapshot and tell the user.
+                if (!finished || captureTask.IsFaulted)
+                {
+                    _annotationSnapshot = null;
+                    InvalidateAnnotationButton();
+                    ShowNoteMessage(Strings.AnnotationHostGone);
+                    return;
+                }
+
                 Log($"EndAnnotation: waited {waitWatch.ElapsedMilliseconds}ms for baseline capture");
             }
 

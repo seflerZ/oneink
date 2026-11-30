@@ -59,6 +59,9 @@ namespace OneInk
         internal static string AnnotationPageChanged => IsChinese
             ? "页面已切换，笔迹追踪快照已丢弃。"
             : "The page changed; the ink tracking snapshot was discarded.";
+        internal static string AnnotationHostGone => IsChinese
+            ? "OneNote 已关闭或失去响应，笔迹追踪已取消。"
+            : "OneNote was closed or stopped responding; ink tracking was cancelled.";
         internal static string AnnotationPromptTitle => IsChinese ? "结束笔迹追踪" : "End Ink Tracking";
         internal static string AnnotationPrompt(int count) => IsChinese
             ? $"追踪期间新增了 {count} 笔。\n\n是：清除这些笔迹\n否：保留它们\n取消：继续追踪"
