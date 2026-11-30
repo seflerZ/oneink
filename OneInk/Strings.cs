@@ -66,6 +66,10 @@ namespace OneInk
         internal static string AnnotationCleared => IsChinese ? "已清除 {0} 笔追踪笔迹。" : "Discarded {0} tracked stroke(s).";
         internal static string AnnotationKept => IsChinese ? "已保留追踪笔迹。" : "Tracked strokes kept.";
         internal static string ErrorAnnotation => IsChinese ? "笔迹追踪出错：{0}" : "Ink tracking error: {0}";
+
+        // Delete progress
+        internal static string DeleteProgressTitle => IsChinese ? "OneInk 正在删除" : "OneInk - Deleting";
+        internal static string DeleteProgressFormat => IsChinese ? "正在删除 {0}/{1} …" : "Deleting {0}/{1} …";
         internal static string DashedSuccess => IsChinese ? "已成功转换 {0} 个墨迹为虚线样式。" : "Converted {0} ink stroke(s) to dashed style.";
         internal static string PartialSelectionSplit => IsChinese
             ? "检测到只有一个墨迹容器，需要拆分后才能操作，是否拆分？"

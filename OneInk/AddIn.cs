@@ -1263,28 +1263,7 @@ namespace OneInk
                             idsToDelete.AddRange(colorObjectIds[selectedColor]);
                     }
 
-                    int deleteFailures = 0;
-                    foreach (string objectId in idsToDelete)
-                    {
-                        try
-                        {
-                            OneNoteApplication.DeletePageContent(pageId, objectId);
-                            deleteFailures = 0;
-                        }
-                        catch (Exception ex)
-                        {
-                            deleteFailures++;
-                            Log($"DeletePageContent failed for {objectId}: {ex.Message}");
-                            if (deleteFailures >= 2)
-                            {
-                                Log("Deletes aborted: the OneNote host appears to be gone");
-                                break;
-                            }
-                        }
-
-                        System.Windows.Forms.Application.DoEvents();
-                        System.Threading.Thread.Sleep(15);
-                    }
+                    DeleteInkObjectsWithProgress(pageId, idsToDelete);
                 }
             }
             catch (Exception ex)
@@ -1480,28 +1459,7 @@ namespace OneInk
                         OneNoteApplication.UpdatePageContent(new XDocument(pageEl).ToString(SaveOptions.DisableFormatting));
                     }
 
-                    int deleteFailures = 0;
-                    foreach (string objectId in idsToDelete)
-                    {
-                        try
-                        {
-                            OneNoteApplication.DeletePageContent(pageId, objectId);
-                            deleteFailures = 0;
-                        }
-                        catch (Exception ex)
-                        {
-                            deleteFailures++;
-                            Log($"DeletePageContent failed for {objectId}: {ex.Message}");
-                            if (deleteFailures >= 2)
-                            {
-                                Log("Deletes aborted: the OneNote host appears to be gone");
-                                break;
-                            }
-                        }
-
-                        System.Windows.Forms.Application.DoEvents();
-                        System.Threading.Thread.Sleep(15);
-                    }
+                    DeleteInkObjectsWithProgress(pageId, idsToDelete);
 
                     Log($"SelectInkColor: erased {selectedColors.Count} color(s), rewrote {updatedInkElements.Count} ink(s), deleted {idsToDelete.Count} ink(s)");
                 }
@@ -1812,36 +1770,128 @@ namespace OneInk
                 OneNoteApplication.UpdatePageContent(new XDocument(pageEl).ToString(SaveOptions.DisableFormatting));
             }
 
-            int consecutiveDeletesFailed = 0;
-            foreach (string objectId in idsToDelete)
-            {
-                try
-                {
-                    OneNoteApplication.DeletePageContent(pageId, objectId);
-                    consecutiveDeletesFailed = 0;
-                }
-                catch (Exception ex)
-                {
-                    consecutiveDeletesFailed++;
-                    Log($"EndAnnotation: delete failed for {objectId}: {ex.Message}");
-                    // RPC failures mean the OneNote host is gone; stop instead of
-                    // hammering it with the remaining deletes.
-                    if (consecutiveDeletesFailed >= 2)
-                    {
-                        Log("EndAnnotation: aborting deletes, the OneNote host appears to be gone");
-                        break;
-                    }
-                }
-
-                // Mass deletes stalled the host on ARM64 (26 objects took ~16s and
-                // then OneNote died). Let the message loop breathe between deletes.
-                System.Windows.Forms.Application.DoEvents();
-                System.Threading.Thread.Sleep(15);
-            }
+            DeleteInkObjectsWithProgress(pageId, idsToDelete);
 
             _annotationSnapshot = null;
             Log($"EndAnnotation: discarded {totalNew} stroke(s), rewrote {updatedInkElements.Count} ink(s), deleted {idsToDelete.Count} ink(s)");
             InvalidateAnnotationButton();
+        }
+
+        /// <summary>
+        /// Simple non-modal progress window shown while deleting many ink objects.
+        /// Mass deletes can take many seconds on some builds, so the user needs to
+        /// see that something is happening.
+        /// </summary>
+        private sealed class DeleteProgressForm : Form
+        {
+            private readonly ProgressBar _bar;
+            private readonly Label _label;
+            private readonly int _total;
+
+            public DeleteProgressForm(int total)
+            {
+                _total = Math.Max(total, 1);
+                Text = Strings.DeleteProgressTitle;
+                FormBorderStyle = FormBorderStyle.FixedSingle;
+                StartPosition = FormStartPosition.CenterParent;
+                MaximizeBox = false;
+                MinimizeBox = false;
+                ShowInTaskbar = false;
+                ControlBox = false;
+                ClientSize = new Size(340, 84);
+
+                _label = new Label
+                {
+                    Left = 12,
+                    Top = 12,
+                    Width = 316,
+                    Height = 20,
+                    Text = string.Format(Strings.DeleteProgressFormat, 0, total),
+                };
+                _bar = new ProgressBar
+                {
+                    Left = 12,
+                    Top = 42,
+                    Width = 316,
+                    Height = 22,
+                    Minimum = 0,
+                    Maximum = _total,
+                };
+                Controls.Add(_label);
+                Controls.Add(_bar);
+            }
+
+            public void SetProgress(int done)
+            {
+                _bar.Value = Math.Min(done, _total);
+                _label.Text = string.Format(Strings.DeleteProgressFormat, done, _total);
+            }
+        }
+
+        /// <summary>
+        /// Deletes the given object ids with progress feedback and throttling.
+        /// Stops early when the host stops answering.
+        /// </summary>
+        private void DeleteInkObjectsWithProgress(string pageId, List<string> idsToDelete)
+        {
+            if (idsToDelete == null || idsToDelete.Count == 0)
+                return;
+
+            DeleteProgressForm progress = null;
+            if (idsToDelete.Count >= 3)
+            {
+                try
+                {
+                    progress = new DeleteProgressForm(idsToDelete.Count);
+                    var window = OneNoteApplication.Windows.CurrentWindow;
+                    var hwnd = new IntPtr(Convert.ToInt64(window.WindowHandle));
+                    progress.Show(new OneNoteWindowOwner(hwnd));
+                }
+                catch
+                {
+                    try { progress?.Show(); } catch { }
+                }
+            }
+
+            int done = 0;
+            int consecutiveFailures = 0;
+            try
+            {
+                foreach (string objectId in idsToDelete)
+                {
+                    try
+                    {
+                        OneNoteApplication.DeletePageContent(pageId, objectId);
+                        consecutiveFailures = 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        consecutiveFailures++;
+                        Log($"DeletePageContent failed for {objectId}: {ex.Message}");
+                        if (consecutiveFailures >= 2)
+                        {
+                            Log("Deletes aborted: the OneNote host appears to be gone");
+                            break;
+                        }
+                    }
+
+                    done++;
+                    try { progress?.SetProgress(done); } catch { }
+
+                    // Mass deletes stalled the host on ARM64; let the message loop breathe.
+                    System.Windows.Forms.Application.DoEvents();
+                    System.Threading.Thread.Sleep(15);
+                }
+            }
+            finally
+            {
+                if (progress != null)
+                {
+                    try { progress.Close(); progress.Dispose(); } catch { }
+                }
+            }
+
+            Log($"DeleteInkObjectsWithProgress: {done}/{idsToDelete.Count} deleted");
         }
 
         /// <summary>
