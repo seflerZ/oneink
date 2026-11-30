@@ -51,12 +51,59 @@ namespace OneInk
                         return inkColors;
                 }
 
-                colors.Add("#000000");
+                // Never invent a color when parsing fails: a fake "#000000" would let a
+                // "delete black" action destroy ink whose real color is unknown.
+                Log("ExtractInkColors: ISF could not be parsed; returning no color");
             }
             catch (Exception ex)
             {
                 Log($"EXCEPTION: {ex.Message}");
-                colors.Add("#000000");
+            }
+
+            return colors;
+        }
+
+        /// <summary>
+        /// Returns one hex color per stroke in the ISF data, in stroke order.
+        /// Empty when the data cannot be parsed.
+        /// </summary>
+        public static List<string> GetStrokeColors(string base64Data)
+        {
+            var colors = new List<string>();
+            if (string.IsNullOrEmpty(base64Data))
+                return colors;
+
+            byte[] raw;
+            try
+            {
+                raw = Convert.FromBase64String(base64Data);
+            }
+            catch
+            {
+                return colors;
+            }
+
+            Microsoft.Ink.Ink ink = null;
+            try
+            {
+                ink = InkDashedConverter.LoadIsf(raw, out _);
+                if (ink == null)
+                    return colors;
+
+                foreach (Microsoft.Ink.Stroke stroke in ink.Strokes)
+                {
+                    var color = stroke.DrawingAttributes.Color;
+                    colors.Add($"#{color.R:X2}{color.G:X2}{color.B:X2}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"GetStrokeColors error: {ex.Message}");
+                colors.Clear();
+            }
+            finally
+            {
+                if (ink != null) ink.Dispose();
             }
 
             return colors;

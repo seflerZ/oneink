@@ -35,6 +35,37 @@ namespace OneInk
         internal static string ErrorDashed => IsChinese ? "转换为虚线墨迹时出错：{0}" : "Error converting to dashed ink: {0}";
         internal static string ErrorSmooth => IsChinese ? "平滑墨迹时出错：{0}" : "Error smoothing ink: {0}";
         internal static string ErrorAlign => IsChinese ? "对齐墨迹时出错：{0}" : "Error aligning ink: {0}";
+
+        // Annotation mode
+        internal static string ButtonColorEraserLabel => IsChinese ? "颜色橡皮" : "Color Eraser";
+        internal static string ButtonColorEraserScreentip => IsChinese
+            ? "按笔画擦除所选颜色的墨迹（保留同块其他颜色）"
+            : "Erase strokes of the chosen color, keeping other colors in the same ink";
+        internal static string ErrorColorEraser => IsChinese ? "颜色橡皮出错：{0}" : "Color eraser error: {0}";
+        internal static string AnnotationBeginLabel => IsChinese ? "开启笔迹追踪" : "Start Ink Tracking";
+        internal static string AnnotationEndLabel => IsChinese ? "结束笔迹追踪" : "End Ink Tracking";
+        internal static string AnnotationBeginTip => IsChinese
+            ? "开启后画的笔迹会在结束时询问是否保留"
+            : "Strokes drawn after starting are offered for keep/discard when you finish";
+        internal static string AnnotationStarted => IsChinese
+            ? "笔迹追踪已开启。画完后再点一次「结束笔迹追踪」。"
+            : "Ink tracking started. Click \"End Ink Tracking\" when done.";
+        internal static string AnnotationNothingNew => IsChinese
+            ? "追踪期间没有新增笔迹。"
+            : "No new strokes were added during tracking.";
+        internal static string AnnotationNothingNewButChanged => IsChinese
+            ? "没有新增墨迹。\n\n检测到已有墨迹块被修改，但无法区分哪些笔画是新画的，因此未做处理。\n请在空白处绘制。"
+            : "No new ink.\n\nSome existing ink was modified, but new strokes cannot be told apart, so nothing was touched.\nDraw on empty space.";
+        internal static string AnnotationPageChanged => IsChinese
+            ? "页面已切换，笔迹追踪快照已丢弃。"
+            : "The page changed; the ink tracking snapshot was discarded.";
+        internal static string AnnotationPromptTitle => IsChinese ? "结束笔迹追踪" : "End Ink Tracking";
+        internal static string AnnotationPrompt(int count) => IsChinese
+            ? $"追踪期间新增了 {count} 笔。\n\n是：清除这些笔迹\n否：保留它们\n取消：继续追踪"
+            : $"Added {count} stroke(s) during tracking.\n\nYes: discard them\nNo: keep them\nCancel: continue tracking";
+        internal static string AnnotationCleared => IsChinese ? "已清除 {0} 笔追踪笔迹。" : "Discarded {0} tracked stroke(s).";
+        internal static string AnnotationKept => IsChinese ? "已保留追踪笔迹。" : "Tracked strokes kept.";
+        internal static string ErrorAnnotation => IsChinese ? "笔迹追踪出错：{0}" : "Ink tracking error: {0}";
         internal static string DashedSuccess => IsChinese ? "已成功转换 {0} 个墨迹为虚线样式。" : "Converted {0} ink stroke(s) to dashed style.";
         internal static string PartialSelectionSplit => IsChinese
             ? "检测到只有一个墨迹容器，需要拆分后才能操作，是否拆分？"

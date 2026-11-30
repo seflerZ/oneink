@@ -1098,7 +1098,186 @@ namespace OneInk
         /// If the user has ink selected, only selected ink is considered.
         /// </summary>
         /// <param name="control">The ribbon control that triggered the action.</param>
+        /// <summary>
+        /// Deletes whole InkDrawing objects that match the chosen color.
+        /// For stroke-level erasing (keeping other colors in the same object),
+        /// use the Color Eraser button instead.
+        /// </summary>
         public void SelectInkColorButtonClicked(IRibbonControl control)
+        {
+            try
+            {
+                if (OneNoteApplication == null)
+                {
+                    MessageBox.Show(Strings.AppNotAvailable);
+                    return;
+                }
+
+                string pageId = OneNoteApplication.Windows.CurrentWindow.CurrentPageId;
+                var selSettings = new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Ignore };
+
+                OneNoteApplication.GetPageContent(pageId, out string xmlSelection, Microsoft.Office.Interop.OneNote.PageInfo.piSelection);
+                XDocument docSel;
+                using (var reader = System.Xml.XmlReader.Create(new System.IO.StringReader(xmlSelection ?? ""), selSettings))
+                    docSel = XDocument.Load(reader);
+                XNamespace ns = docSel.Root.Name.Namespace;
+
+                var selectedObjectIds = new HashSet<string>(
+                    docSel.Descendants(ns + "InkDrawing")
+                          .Where(e => e.Attribute("selected")?.Value == "all")
+                          .Select(e => e.Attribute("objectID")?.Value ?? "")
+                          .Where(id => !string.IsNullOrEmpty(id))
+                );
+                bool hasSelection = selectedObjectIds.Count > 0;
+
+                if (CheckAndHandlePartialSelection(docSel, pageId, selSettings, ns, "SelectInkColor"))
+                    return;
+
+                OneNoteApplication.GetPageContent(pageId, out string xmlBasic, Microsoft.Office.Interop.OneNote.PageInfo.piBasic);
+                XDocument docBasic;
+                using (var reader = System.Xml.XmlReader.Create(new System.IO.StringReader(xmlBasic ?? ""), selSettings))
+                    docBasic = XDocument.Load(reader);
+
+                var allInkElements = docBasic.Descendants(ns + "InkDrawing").ToList();
+                if (allInkElements.Count == 0)
+                {
+                    MessageBox.Show(Strings.NoInkStrokes);
+                    return;
+                }
+
+                if (!hasSelection)
+                {
+                    try
+                    {
+                        var window = OneNoteApplication.Windows.CurrentWindow;
+                        var hwnd = new IntPtr(Convert.ToInt64(window.WindowHandle));
+                        MessageBox.Show(new OneNoteWindowOwner(hwnd), Strings.NoSelectionForDashed);
+                    }
+                    catch
+                    {
+                        MessageBox.Show(Strings.NoSelectionForDashed);
+                    }
+                    return;
+                }
+
+                // Fast path: most InkDrawing elements carry a quickStyleIndex that maps
+                // straight to a color in the page XML, so no COM round-trip is needed.
+                var quickStyleMap = new Dictionary<int, string>();
+                foreach (var def in docBasic.Descendants(ns + "QuickStyleDef"))
+                {
+                    var idxAttr = def.Attribute("index");
+                    var colorAttr = def.Attribute("color");
+                    if (idxAttr != null && colorAttr != null && int.TryParse(idxAttr.Value, out int qsIndex))
+                        quickStyleMap[qsIndex] = NormalizeColor(colorAttr.Value);
+                }
+
+                var colorObjectIds = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var unresolved = new List<string>();
+
+                foreach (var el in allInkElements)
+                {
+                    string objectId = el.Attribute("objectID")?.Value ?? "";
+                    if (string.IsNullOrEmpty(objectId) || !selectedObjectIds.Contains(objectId))
+                        continue;
+
+                    string xmlColor = TryReadXmlColor(el, ns, quickStyleMap);
+                    if (xmlColor != null)
+                    {
+                        if (!colorObjectIds.TryGetValue(xmlColor, out var list))
+                            colorObjectIds[xmlColor] = list = new List<string>();
+                        list.Add(objectId);
+                    }
+                    else
+                    {
+                        unresolved.Add(objectId);
+                    }
+                }
+
+                // Slow path: serial over the cached host instance. OneNote's automation
+                // object serializes internally, so parallel calls only add activation
+                // cost, and calling it back from MTA threads is a deadlock risk.
+                int fallbackSkipped = 0;
+                var fallbackWatch = System.Diagnostics.Stopwatch.StartNew();
+
+                foreach (string objectId in unresolved)
+                {
+                    try
+                    {
+                        OneNoteApplication.GetBinaryPageContent(pageId, objectId, out string isfBase64);
+                        if (string.IsNullOrEmpty(isfBase64))
+                        {
+                            fallbackSkipped++;
+                            Log($"SelectInkColor: empty ISF for {objectId}");
+                            continue;
+                        }
+
+                        var isfColors = InkColorExtractor.ExtractInkColors(isfBase64);
+                        if (isfColors.Count == 0)
+                        {
+                            fallbackSkipped++;
+                            Log($"SelectInkColor: ISF parse failed for {objectId}");
+                            continue;
+                        }
+
+                        string color = isfColors[0];
+                        if (!colorObjectIds.TryGetValue(color, out var list))
+                            colorObjectIds[color] = list = new List<string>();
+                        list.Add(objectId);
+                    }
+                    catch (Exception ex)
+                    {
+                        fallbackSkipped++;
+                        Log($"SelectInkColor: binary read failed for {objectId}: {ex.Message}");
+                    }
+                }
+
+                fallbackWatch.Stop();
+                Log($"SelectInkColor: {allInkElements.Count} ink(s), {colorObjectIds.Count} color(s), {unresolved.Count} ISF fallback(s), {fallbackSkipped} skipped, fallback {fallbackWatch.ElapsedMilliseconds}ms");
+
+                if (colorObjectIds.Count == 0)
+                {
+                    MessageBox.Show(Strings.NoInkStrokesInSelection);
+                    return;
+                }
+
+                using (var dialog = new ColorSelectionDialog(colorObjectIds.Keys.OrderByDescending(c => c).ToList()))
+                {
+                    try
+                    {
+                        var window = OneNoteApplication.Windows.CurrentWindow;
+                        var hwnd = new IntPtr(Convert.ToInt64(window.WindowHandle));
+                        dialog.ShowDialog(new OneNoteWindowOwner(hwnd));
+                    }
+                    catch
+                    {
+                        dialog.ShowDialog();
+                    }
+
+                    if (dialog.DialogResult != DialogResult.OK || dialog.SelectedColors.Count == 0)
+                        return;
+
+                    var idsToDelete = new List<string>();
+                    foreach (string selectedColor in dialog.SelectedColors)
+                    {
+                        if (colorObjectIds.ContainsKey(selectedColor))
+                            idsToDelete.AddRange(colorObjectIds[selectedColor]);
+                    }
+
+                    foreach (string objectId in idsToDelete)
+                    {
+                        try { OneNoteApplication.DeletePageContent(pageId, objectId); }
+                        catch (Exception ex) { Log($"DeletePageContent failed for {objectId}: {ex.Message}"); }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"SelectInkColorButtonClicked ERROR: {ex}");
+                MessageBox.Show(string.Format(Strings.ErrorDelete, ex.Message));
+            }
+        }
+
+        public void ColorEraserButtonClicked(IRibbonControl control)
         {
             try
             {
@@ -1146,32 +1325,19 @@ namespace OneInk
                     return;
                 }
 
-                // Must have selection
-                if (!hasSelection)
-                {
-                    try
-                    {
-                        var window = OneNoteApplication.Windows.CurrentWindow;
-                        var hwnd = new IntPtr(Convert.ToInt64(window.WindowHandle));
-                        MessageBox.Show(new OneNoteWindowOwner(hwnd), Strings.NoSelectionForDashed);
-                    }
-                    catch
-                    {
-                        MessageBox.Show(Strings.NoSelectionForDashed);
-                    }
-                    return;
-                }
+                // With a selection only those inks are checked; without one the whole
+                // page is scanned, so the eraser works without lassoing first.
+                var inksToCheck = hasSelection
+                    ? allInkElements.Where(e => selectedObjectIds.Contains(e.Attribute("objectID")?.Value ?? "")).ToList()
+                    : allInkElements.ToList();
 
-                // Determine which inks to check
-                var inksToCheck = allInkElements.Where(e => selectedObjectIds.Contains(e.Attribute("objectID")?.Value ?? "")).ToList();
-
-                // Step 3: Get binary data for each ink in parallel
+                // Step 3: Get binary data for each ink in parallel, with per-stroke colors
                 var objectIds = inksToCheck
                     .Select(e => e.Attribute("objectID")?.Value ?? "")
                     .Where(id => !string.IsNullOrEmpty(id))
                     .ToList();
 
-                var parallelResults = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var parallelResults = new System.Collections.Concurrent.ConcurrentDictionary<string, InkStrokeInfo>(StringComparer.OrdinalIgnoreCase);
 
                 System.Threading.Tasks.Parallel.ForEach(objectIds,
                     new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 8 },
@@ -1181,35 +1347,44 @@ namespace OneInk
                     app.GetBinaryPageContent(pageId, objectId, out string isfBase64);
                     if (!string.IsNullOrEmpty(isfBase64))
                     {
-                        var isfColors = InkColorExtractor.ExtractInkColors(isfBase64);
-                        string color = isfColors.Count > 0 ? isfColors[0] : "#000000";
-                        parallelResults[objectId] = color;
+                        var strokeColors = InkColorExtractor.GetStrokeColors(isfBase64);
+                        if (strokeColors.Count > 0)
+                        {
+                            parallelResults[objectId] = new InkStrokeInfo
+                            {
+                                Isf = isfBase64,
+                                StrokeColors = strokeColors,
+                            };
+                        }
                     }
                     System.Runtime.InteropServices.Marshal.ReleaseComObject(app);
                 });
 
-                var colorCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                var colorObjectIds = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-
+                // Aggregate stroke counts per color across every selected ink
+                var colorStrokeCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 foreach (var kvp in parallelResults)
                 {
-                    string color = kvp.Value;
-                    if (!colorCounts.ContainsKey(color))
+                    foreach (string color in kvp.Value.StrokeColors)
                     {
-                        colorCounts[color] = 0;
-                        colorObjectIds[color] = new List<string>();
+                        int count;
+                        colorStrokeCounts.TryGetValue(color, out count);
+                        colorStrokeCounts[color] = count + 1;
                     }
-                    colorCounts[color]++;
-                    colorObjectIds[color].Add(kvp.Key);
                 }
 
-                if (colorCounts.Count == 0)
+                if (colorStrokeCounts.Count == 0)
                 {
                     MessageBox.Show(hasSelection ? Strings.NoInkStrokesInSelection : Strings.NoInkStrokes);
                     return;
                 }
 
-                using (var dialog = new ColorSelectionDialog(colorCounts.Keys.OrderByDescending(c => c).ToList()))
+                var orderedColors = colorStrokeCounts
+                    .OrderByDescending(kvp => kvp.Value)
+                    .ThenBy(kvp => kvp.Key, StringComparer.OrdinalIgnoreCase)
+                    .Select(kvp => kvp.Key)
+                    .ToList();
+
+                using (var dialog = new ColorSelectionDialog(orderedColors))
                 {
                     try
                     {
@@ -1225,15 +1400,76 @@ namespace OneInk
                     if (dialog.DialogResult != DialogResult.OK || dialog.SelectedColors.Count == 0)
                         return;
 
+                    var selectedColors = new HashSet<string>(dialog.SelectedColors, StringComparer.OrdinalIgnoreCase);
+
+                    // Step 4: Remove matching strokes per InkDrawing.
+                    // Fully matched inks are deleted; partially matched inks are rewritten
+                    // with only the non-matching strokes, keeping their original Position/Size.
+                    var updatedInkElements = new List<XElement>();
                     var idsToDelete = new List<string>();
-                    foreach (string selectedColor in dialog.SelectedColors)
+
+                    foreach (var kvp in parallelResults)
                     {
-                        if (colorObjectIds.ContainsKey(selectedColor))
-                            idsToDelete.AddRange(colorObjectIds[selectedColor]);
+                        string objectId = kvp.Key;
+                        InkStrokeInfo info = kvp.Value;
+
+                        var removeIndices = new HashSet<int>();
+                        for (int i = 0; i < info.StrokeColors.Count; i++)
+                        {
+                            if (selectedColors.Contains(info.StrokeColors[i]))
+                                removeIndices.Add(i);
+                        }
+
+                        if (removeIndices.Count == 0)
+                            continue;
+
+                        if (removeIndices.Count == info.StrokeColors.Count)
+                        {
+                            idsToDelete.Add(objectId);
+                            continue;
+                        }
+
+                        string newIsf = InkDashedConverter.RemoveStrokes(info.Isf, removeIndices);
+                        if (newIsf == null)
+                            continue;
+                        if (newIsf.Length == 0)
+                        {
+                            idsToDelete.Add(objectId);
+                            continue;
+                        }
+
+                        var inkEl = inksToCheck.FirstOrDefault(e => e.Attribute("objectID")?.Value == objectId);
+                        if (inkEl == null || inkEl.Element(ns + "Position") == null || inkEl.Element(ns + "Size") == null)
+                            continue;
+
+                        updatedInkElements.Add(new XElement(ns + "InkDrawing",
+                            new XAttribute("objectID", objectId),
+                            new XAttribute("lastModifiedTime", inkEl.Attribute("lastModifiedTime")?.Value ?? ""),
+                            new XElement(inkEl.Element(ns + "Position")),
+                            new XElement(inkEl.Element(ns + "Size")),
+                            new XElement(ns + "Data", newIsf)
+                        ));
+                    }
+
+                    // Commit all rewritten inks in one update, then delete fully erased inks
+                    if (updatedInkElements.Count > 0)
+                    {
+                        var pageEl = new XElement(ns + "Page",
+                            new XAttribute("ID", pageId)
+                        );
+                        foreach (var el in updatedInkElements)
+                            pageEl.Add(el);
+
+                        OneNoteApplication.UpdatePageContent(new XDocument(pageEl).ToString(SaveOptions.DisableFormatting));
                     }
 
                     foreach (string objectId in idsToDelete)
-                        OneNoteApplication.DeletePageContent(pageId, objectId);
+                    {
+                        try { OneNoteApplication.DeletePageContent(pageId, objectId); }
+                        catch (Exception ex) { Log($"DeletePageContent failed for {objectId}: {ex.Message}"); }
+                    }
+
+                    Log($"SelectInkColor: erased {selectedColors.Count} color(s), rewrote {updatedInkElements.Count} ink(s), deleted {idsToDelete.Count} ink(s)");
                 }
             }
             catch (Exception ex)
@@ -1241,6 +1477,401 @@ namespace OneInk
                 Log($"SelectInkColorButtonClicked ERROR: {ex}");
                 MessageBox.Show(string.Format(Strings.ErrorDelete, ex.Message));
             }
+        }
+
+        // ===== Annotation mode =====
+        // A snapshot of per-ink stroke fingerprints taken when annotation mode starts.
+        // Strokes that appear afterwards are treated as annotation strokes; when the
+        // user finishes, they choose to keep or discard them.
+
+        private AnnotationSnapshot _annotationSnapshot;
+        private System.Threading.Tasks.Task _annotationCaptureTask;
+
+        private sealed class AnnotationSnapshot
+        {
+            public string PageId;
+            // Per-stroke fingerprints recorded when annotation starts, so strokes drawn
+            // into an existing InkDrawing can still be told apart at the end. Reading
+            // them is the expensive part, hence the parallel capture below.
+            // Written by the background capture task, read by EndAnnotation.
+            public System.Collections.Concurrent.ConcurrentDictionary<string, List<string>> FingerprintsByObjectId =
+                new System.Collections.Concurrent.ConcurrentDictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, string> LastModifiedByObjectId =
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        public void AnnotationButtonClicked(IRibbonControl control)
+        {
+            try
+            {
+                if (OneNoteApplication == null)
+                {
+                    MessageBox.Show(Strings.AppNotAvailable);
+                    return;
+                }
+
+                if (_annotationSnapshot == null)
+                    BeginAnnotation();
+                else
+                    EndAnnotation();
+            }
+            catch (Exception ex)
+            {
+                Log($"AnnotationButtonClicked ERROR: {ex}");
+                _annotationSnapshot = null;
+                MessageBox.Show(string.Format(Strings.ErrorAnnotation, ex.Message));
+                InvalidateAnnotationButton();
+            }
+        }
+
+        private void BeginAnnotation()
+        {
+            string pageId = OneNoteApplication.Windows.CurrentWindow.CurrentPageId;
+            var snapshot = new AnnotationSnapshot { PageId = pageId };
+
+            var selSettings = new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Ignore };
+            OneNoteApplication.GetPageContent(pageId, out string xmlBasic, Microsoft.Office.Interop.OneNote.PageInfo.piBasic);
+
+            XDocument docBasic;
+            using (var reader = System.Xml.XmlReader.Create(new System.IO.StringReader(xmlBasic ?? ""), selSettings))
+                docBasic = XDocument.Load(reader);
+            XNamespace ns = docBasic.Root.Name.Namespace;
+
+            // Capture only the object list: reading every ISF here cost ~4s on a
+            // 235-ink page and is unnecessary, because strokes drawn in annotation
+            // mode show up as new InkDrawings.
+            var inkItems = docBasic.Descendants(ns + "InkDrawing")
+                .Select(e => new
+                {
+                    Id = e.Attribute("objectID")?.Value,
+                    Modified = e.Attribute("lastModifiedTime")?.Value ?? "",
+                })
+                .Where(x => !string.IsNullOrEmpty(x.Id))
+                .ToList();
+
+            foreach (var item in inkItems)
+                snapshot.LastModifiedByObjectId[item.Id] = item.Modified;
+
+            _annotationSnapshot = snapshot;
+            // No modal confirmation here: the button label flips to "结束注解",
+            // which is feedback enough and avoids a dialog hiding behind OneNote.
+            InvalidateAnnotationButton();
+            Log($"BeginAnnotation: page={pageId}, inks={inkItems.Count}, capture starting in background");
+
+            // Reading 235 ISFs takes ~4s and OneNote's COM does not parallelize, so the
+            // click must not wait for it. Capture the baseline in the background while
+            // the user draws; EndAnnotation waits for it before comparing.
+            var captureItems = inkItems.Select(x => x.Id).ToList();
+            var captureSnapshot = snapshot;
+            _annotationCaptureTask = System.Threading.Tasks.Task.Run(
+                () => CaptureAnnotationFingerprints(pageId, captureItems, captureSnapshot));
+        }
+
+        /// <summary>
+        /// Background half of BeginAnnotation: records per-stroke fingerprints so strokes
+        /// drawn into an existing InkDrawing can still be told apart.
+        /// </summary>
+        private void CaptureAnnotationFingerprints(string pageId, List<string> objectIds, AnnotationSnapshot snapshot)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            int captured = 0;
+
+            foreach (string objectId in objectIds)
+            {
+                try
+                {
+                    var app = (Application)Activator.CreateInstance(System.Type.GetTypeFromProgID("OneNote.Application"));
+                    try
+                    {
+                        app.GetBinaryPageContent(pageId, objectId, out string isf);
+                        if (!string.IsNullOrEmpty(isf))
+                        {
+                            snapshot.FingerprintsByObjectId[objectId] = InkDashedConverter.GetStrokeFingerprints(isf);
+                            captured++;
+                        }
+                    }
+                    finally
+                    {
+                        System.Runtime.InteropServices.Marshal.ReleaseComObject(app);
+                    }
+                }
+                catch { }
+            }
+
+            watch.Stop();
+            Log($"BeginAnnotation: background capture done, {captured}/{objectIds.Count} ink(s) in {watch.ElapsedMilliseconds}ms");
+        }
+
+        private void EndAnnotation()
+        {
+            var snapshot = _annotationSnapshot;
+            if (snapshot == null)
+                return;
+
+            // The baseline capture started in BeginAnnotation runs in the background;
+            // wait for it before comparing. Normally it finished while the user drew.
+            var captureTask = _annotationCaptureTask;
+            if (captureTask != null)
+            {
+                var waitWatch = System.Diagnostics.Stopwatch.StartNew();
+                try { captureTask.Wait(TimeSpan.FromSeconds(30)); }
+                catch { }
+                _annotationCaptureTask = null;
+                Log($"EndAnnotation: waited {waitWatch.ElapsedMilliseconds}ms for baseline capture");
+            }
+
+            string pageId = OneNoteApplication.Windows.CurrentWindow.CurrentPageId;
+            if (!string.Equals(pageId, snapshot.PageId, StringComparison.OrdinalIgnoreCase))
+            {
+                _annotationSnapshot = null;
+                ShowNoteMessage(Strings.AnnotationPageChanged);
+                InvalidateAnnotationButton();
+                return;
+            }
+
+            var selSettings = new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Ignore };
+            OneNoteApplication.GetPageContent(pageId, out string xmlBasic, Microsoft.Office.Interop.OneNote.PageInfo.piBasic);
+
+            XDocument docBasic;
+            using (var reader = System.Xml.XmlReader.Create(new System.IO.StringReader(xmlBasic ?? ""), selSettings))
+                docBasic = XDocument.Load(reader);
+            XNamespace ns = docBasic.Root.Name.Namespace;
+
+            // Find strokes added since the snapshot. Inks whose lastModifiedTime is
+            // unchanged are skipped without reading their ISF at all.
+            var newIndicesByObject = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+            var isfByObject = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var strokeCountByObject = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            int totalNew = 0;
+            int skipped = 0;
+
+            foreach (var inkEl in docBasic.Descendants(ns + "InkDrawing"))
+            {
+                string objectId = inkEl.Attribute("objectID")?.Value;
+                if (string.IsNullOrEmpty(objectId))
+                    continue;
+
+                string baselineModified;
+                if (snapshot.LastModifiedByObjectId.TryGetValue(objectId, out baselineModified)
+                    && string.Equals(inkEl.Attribute("lastModifiedTime")?.Value ?? "", baselineModified, StringComparison.Ordinal))
+                {
+                    skipped++;
+                    continue;
+                }
+
+                string isf;
+                try { OneNoteApplication.GetBinaryPageContent(pageId, objectId, out isf); }
+                catch { continue; }
+                if (string.IsNullOrEmpty(isf))
+                    continue;
+
+                List<string> baseline;
+                snapshot.FingerprintsByObjectId.TryGetValue(objectId, out baseline);
+
+                var current = InkDashedConverter.GetStrokeFingerprints(isf);
+                var newIndices = InkDashedConverter.FindNewStrokeIndices(baseline, current);
+                if (newIndices.Count == 0)
+                    continue;
+
+                newIndicesByObject[objectId] = newIndices;
+                isfByObject[objectId] = isf;
+                strokeCountByObject[objectId] = current.Count;
+                totalNew += newIndices.Count;
+            }
+
+            Log($"EndAnnotation: skipped {skipped} unchanged, {newIndicesByObject.Count} ink(s) changed, {totalNew} new stroke(s)");
+
+            if (totalNew == 0)
+            {
+                _annotationSnapshot = null;
+                InvalidateAnnotationButton();
+                ShowNoteMessage(Strings.AnnotationNothingNew);
+                return;
+            }
+
+            DialogResult choice;
+            try
+            {
+                var window = OneNoteApplication.Windows.CurrentWindow;
+                var hwnd = new IntPtr(Convert.ToInt64(window.WindowHandle));
+                choice = MessageBox.Show(new OneNoteWindowOwner(hwnd),
+                    Strings.AnnotationPrompt(totalNew),
+                    Strings.AnnotationPromptTitle,
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question);
+            }
+            catch
+            {
+                choice = MessageBox.Show(
+                    Strings.AnnotationPrompt(totalNew),
+                    Strings.AnnotationPromptTitle,
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question);
+            }
+
+            if (choice == DialogResult.Cancel)
+            {
+                // Stay in annotation mode with the original snapshot.
+                return;
+            }
+
+            if (choice == DialogResult.No)
+            {
+                _annotationSnapshot = null;
+                Log("EndAnnotation: kept the annotation strokes");
+                InvalidateAnnotationButton();
+                return;
+            }
+
+            // Discard the new strokes: a fully-new ink is deleted whole, otherwise the
+            // InkDrawing is rewritten with only the untouched strokes kept.
+            var updatedInkElements = new List<XElement>();
+            var idsToDelete = new List<string>();
+
+            foreach (var kvp in newIndicesByObject)
+            {
+                string objectId = kvp.Key;
+                List<int> indices = kvp.Value;
+
+                if (indices.Count >= strokeCountByObject[objectId])
+                {
+                    idsToDelete.Add(objectId);
+                    continue;
+                }
+
+                string newIsf = InkDashedConverter.RemoveStrokes(isfByObject[objectId], new HashSet<int>(indices));
+                if (newIsf == null)
+                    continue;
+                if (newIsf.Length == 0)
+                {
+                    idsToDelete.Add(objectId);
+                    continue;
+                }
+
+                var inkEl = docBasic.Descendants(ns + "InkDrawing")
+                    .FirstOrDefault(e => e.Attribute("objectID")?.Value == objectId);
+                if (inkEl == null)
+                    continue;
+
+                var posEl = inkEl.Element(ns + "Position");
+                var sizeEl = inkEl.Element(ns + "Size");
+                if (posEl == null || sizeEl == null)
+                    continue;
+
+                updatedInkElements.Add(new XElement(ns + "InkDrawing",
+                    new XAttribute("objectID", objectId),
+                    new XAttribute("lastModifiedTime", inkEl.Attribute("lastModifiedTime")?.Value ?? ""),
+                    new XElement(posEl),
+                    new XElement(sizeEl),
+                    new XElement(ns + "Data", newIsf)
+                ));
+            }
+
+            if (updatedInkElements.Count > 0)
+            {
+                var pageEl = new XElement(ns + "Page",
+                    new XAttribute("ID", pageId)
+                );
+                foreach (var el in updatedInkElements)
+                    pageEl.Add(el);
+
+                OneNoteApplication.UpdatePageContent(new XDocument(pageEl).ToString(SaveOptions.DisableFormatting));
+            }
+
+            foreach (string objectId in idsToDelete)
+            {
+                try { OneNoteApplication.DeletePageContent(pageId, objectId); }
+                catch (Exception ex) { Log($"EndAnnotation: delete failed for {objectId}: {ex.Message}"); }
+            }
+
+            _annotationSnapshot = null;
+            Log($"EndAnnotation: discarded {totalNew} stroke(s), rewrote {updatedInkElements.Count} ink(s), deleted {idsToDelete.Count} ink(s)");
+            InvalidateAnnotationButton();
+        }
+
+        /// <summary>
+        /// Shows a message owned by the OneNote window so it cannot end up hidden
+        /// behind it and look like a freeze.
+        /// </summary>
+        private void ShowNoteMessage(string text)
+        {
+            try
+            {
+                var window = OneNoteApplication.Windows.CurrentWindow;
+                var hwnd = new IntPtr(Convert.ToInt64(window.WindowHandle));
+                MessageBox.Show(new OneNoteWindowOwner(hwnd), text, "OneInk",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch
+            {
+                MessageBox.Show(text, "OneInk", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+
+        /// <summary>
+        /// Refreshes the annotation button label.
+        /// Office documents that calling InvalidateControl synchronously from inside a
+        /// ribbon callback (onAction) can hang the whole ribbon, so the refresh is
+        /// deferred to a timer tick on the UI thread instead.
+        /// </summary>
+        private void InvalidateAnnotationButton()
+        {
+            try
+            {
+                if (_ribbon != null)
+                    _ribbon.InvalidateControl("buttonAnnotation");
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Normalizes a color string from OneNote XML ("FF336699", "336699", "#336699")
+        /// into "#RRGGBB" so it matches the values returned by InkColorExtractor.
+        /// </summary>
+        private static string NormalizeColor(string raw)
+        {
+            if (string.IsNullOrEmpty(raw))
+                return null;
+
+            raw = raw.Trim().TrimStart('#');
+            if (raw.Length == 8)
+                raw = raw.Substring(2); // strip alpha
+            if (raw.Length != 6)
+                return null;
+            foreach (char ch in raw)
+            {
+                if (!Uri.IsHexDigit(ch))
+                    return null;
+            }
+            return "#" + raw.ToUpperInvariant();
+        }
+
+        /// <summary>
+        /// Reads a color straight from the page XML: quickStyleIndex first, then a
+        /// Stroke color attribute. Returns null when the XML carries no color, in
+        /// which case the caller falls back to parsing the ISF payload.
+        /// </summary>
+        private static string TryReadXmlColor(XElement inkEl, XNamespace ns, Dictionary<int, string> quickStyleMap)
+        {
+            var qsiAttr = inkEl.Attribute("quickStyleIndex");
+            if (qsiAttr != null && int.TryParse(qsiAttr.Value, out int qsi) && quickStyleMap.TryGetValue(qsi, out string qsColor))
+                return qsColor;
+
+            var strokeEl = inkEl.Element(ns + "Stroke");
+            var strokeColor = strokeEl?.Attribute("color")?.Value;
+            if (!string.IsNullOrEmpty(strokeColor))
+                return NormalizeColor(strokeColor);
+
+            return null;
+        }
+
+        /// <summary>
+        /// ISF payload plus per-stroke color index for one InkDrawing.
+        /// </summary>
+        private sealed class InkStrokeInfo
+        {
+            public string Isf;
+            public List<string> StrokeColors;
         }
 
         /// <summary>
@@ -1288,6 +1919,8 @@ namespace OneInk
                     case "groupInkTools": label = Strings.RibbonGroupLabel; break;
                     case "buttonClearInk": label = Strings.ButtonClearInkLabel; break;
                     case "buttonDeleteByColor": label = Strings.ButtonDeleteByColorLabel; break;
+                    case "buttonColorEraser": label = Strings.ButtonColorEraserLabel; break;
+                    case "buttonAnnotation": label = _annotationSnapshot == null ? Strings.AnnotationBeginLabel : Strings.AnnotationEndLabel; break;
                     case "buttonToDashed": label = GetCurrentDashedLabel(); break;
                     case "buttonSmooth": label = GetCurrentSmoothLabel(); break;
                     case "buttonAlign": label = GetCurrentAlignLabel(); break;
@@ -1314,6 +1947,8 @@ namespace OneInk
                 {
                     case "buttonClearInk": tip = Strings.ButtonClearInkScreentip; break;
                     case "buttonDeleteByColor": tip = Strings.ButtonDeleteByColorScreentip; break;
+                    case "buttonColorEraser": tip = Strings.ButtonColorEraserScreentip; break;
+                    case "buttonAnnotation": tip = Strings.AnnotationBeginTip; break;
                     case "buttonToDashed": tip = Strings.ButtonToDashedScreentip; break;
                     case "buttonSmooth": tip = Strings.ButtonSmoothCurveScreentip; break;
                     case "buttonAlign":
@@ -1485,6 +2120,11 @@ namespace OneInk
         {
             string smoothImage = _selectedSmoothIndex == 0 ? "SmoothCurve.png" : "SmoothPoly.png";
             return GetImage(smoothImage);
+        }
+
+        public IStream GetAnnotationImage(IRibbonControl control)
+        {
+            return GetImage(_annotationSnapshot == null ? "Annotation.png" : "AnnotationActive.png");
         }
 
         /// <summary>

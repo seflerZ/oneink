@@ -1445,6 +1445,153 @@ namespace OneInk
         }
 
         /// <summary>
+        /// Returns a stable geometric fingerprint per stroke, in stroke order.
+        /// Used by annotation mode to tell which strokes appeared after a snapshot.
+        /// </summary>
+        public static List<string> GetStrokeFingerprints(string isfBase64)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrEmpty(isfBase64))
+                return result;
+
+            byte[] raw;
+            try
+            {
+                raw = Convert.FromBase64String(isfBase64);
+            }
+            catch
+            {
+                return result;
+            }
+
+            Ink ink = null;
+            try
+            {
+                ink = LoadIsf(raw, out _);
+                if (ink == null)
+                    return result;
+
+                foreach (Stroke s in ink.Strokes)
+                {
+                    var pts = GetStrokePoints(s);
+                    var bbox = s.GetBoundingBox();
+                    string first = pts.Count > 0 ? $"{pts[0].X},{pts[0].Y}" : "";
+                    string last = pts.Count > 0 ? $"{pts[pts.Count - 1].X},{pts[pts.Count - 1].Y}" : "";
+                    result.Add($"{pts.Count}|{bbox.X},{bbox.Y},{bbox.Width},{bbox.Height}|{first}|{last}");
+                }
+            }
+            catch
+            {
+                result.Clear();
+            }
+            finally
+            {
+                if (ink != null) ink.Dispose();
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Returns the indices of strokes in <paramref name="current"/> that are not
+        /// present in <paramref name="baseline"/>, matched as multisets of fingerprints.
+        /// </summary>
+        public static List<int> FindNewStrokeIndices(List<string> baseline, List<string> current)
+        {
+            var newIndices = new List<int>();
+            if (current == null || current.Count == 0)
+                return newIndices;
+
+            var remaining = new Dictionary<string, int>(StringComparer.Ordinal);
+            if (baseline != null)
+            {
+                foreach (string fp in baseline)
+                {
+                    int count;
+                    remaining.TryGetValue(fp, out count);
+                    remaining[fp] = count + 1;
+                }
+            }
+
+            for (int i = 0; i < current.Count; i++)
+            {
+                string fp = current[i];
+                int count;
+                if (remaining.TryGetValue(fp, out count) && count > 0)
+                {
+                    remaining[fp] = count - 1;
+                }
+                else
+                {
+                    newIndices.Add(i);
+                }
+            }
+
+            return newIndices;
+        }
+
+        /// <summary>
+        /// Removes the given stroke indices from ISF data while keeping the remaining
+        /// strokes at their original coordinates, so the InkDrawing's Position/Size
+        /// stay valid and no offset recomputation is needed.
+        /// Returns the new base64 ISF, an empty string when every stroke is removed,
+        /// or null when the data cannot be parsed.
+        /// </summary>
+        public static string RemoveStrokes(string isfBase64, ICollection<int> removeIndices)
+        {
+            if (string.IsNullOrEmpty(isfBase64) || removeIndices == null || removeIndices.Count == 0)
+                return null;
+
+            byte[] raw;
+            try
+            {
+                raw = Convert.FromBase64String(isfBase64);
+            }
+            catch
+            {
+                return null;
+            }
+
+            Ink srcInk = null;
+            Ink dstInk = null;
+            try
+            {
+                srcInk = LoadIsf(raw, out _);
+                if (srcInk == null)
+                    return null;
+
+                // Clone the whole ink, then delete the matching strokes from the copy.
+                // Iterate backwards so stroke indices stay valid while deleting.
+                // Stroke objects carry no Clone(), but Ink.Clone() preserves points,
+                // pressure and drawing attributes exactly.
+                dstInk = srcInk.Clone();
+                if (dstInk == null)
+                    return null;
+
+                for (int i = dstInk.Strokes.Count - 1; i >= 0; i--)
+                {
+                    if (removeIndices.Contains(i))
+                        dstInk.DeleteStroke(dstInk.Strokes[i]);
+                }
+
+                if (dstInk.Strokes.Count == 0)
+                    return string.Empty;
+
+                byte[] result = dstInk.Save();
+                return Convert.ToBase64String(result);
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (dstInk != null) dstInk.Dispose();
+                if (srcInk != null) srcInk.Dispose();
+            }
+        }
+
+        /// <summary>
         /// Extracts specified strokes from ISF data to create a new ISF.
         /// </summary>
         public static string ExtractStrokes(

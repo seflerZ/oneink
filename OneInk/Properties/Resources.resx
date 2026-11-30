@@ -66,6 +66,7 @@
                 &lt;group id="groupInkTools" getLabel="GetLabel"&gt;
                     &lt;button id="buttonClearInk" getLabel="GetLabel" size="large" getScreentip="GetScreentip" onAction="ClearInkButtonClicked" image="ClearAll.png"/&gt;
                     &lt;button id="buttonDeleteByColor" getLabel="GetLabel" size="large" getScreentip="GetScreentip" onAction="SelectInkColorButtonClicked" image="DeleteByColor.png"/&gt;
+                    &lt;button id="buttonAnnotation" getLabel="GetLabel" size="large" getScreentip="GetScreentip" onAction="AnnotationButtonClicked" getImage="GetAnnotationImage"/&gt;
                     &lt;splitButton id="splitToDashed" size="large"&gt;
                         &lt;button id="buttonToDashed" getLabel="GetLabel" getScreentip="GetScreentip" onAction="ToDashedInkButtonClicked" getImage="GetToDashedImage"/&gt;
                         &lt;menu&gt;
