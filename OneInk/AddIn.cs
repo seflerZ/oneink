@@ -1490,7 +1490,6 @@ namespace OneInk
         // user finishes, they choose to keep or discard them.
 
         private AnnotationSnapshot _annotationSnapshot;
-        private System.Threading.Tasks.Task _annotationCaptureTask;
 
         // Deletes pile up in the OneNote host; track how many this session has done
         // for diagnostics. Degradation itself is detected by per-delete timing.
@@ -1499,12 +1498,10 @@ namespace OneInk
         private sealed class AnnotationSnapshot
         {
             public string PageId;
-            // Per-stroke fingerprints recorded when annotation starts, so strokes drawn
-            // into an existing InkDrawing can still be told apart at the end. Reading
-            // them is the expensive part, hence the parallel capture below.
-            // Written by the background capture task, read by EndAnnotation.
-            public System.Collections.Concurrent.ConcurrentDictionary<string, List<string>> FingerprintsByObjectId =
-                new System.Collections.Concurrent.ConcurrentDictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            // Only the object list is captured. OneNote automation calls are STA and
+            // all marshal to the UI thread, so reading hundreds of ISFs up front (even
+            // from a background task) freezes the ribbon. Strokes drawn during tracking
+            // are detected as new InkDrawings instead.
             public Dictionary<string, string> LastModifiedByObjectId =
                 new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         }
@@ -1565,62 +1562,7 @@ namespace OneInk
             // No modal confirmation here: the button label flips to "结束注解",
             // which is feedback enough and avoids a dialog hiding behind OneNote.
             InvalidateAnnotationButton();
-            Log($"BeginAnnotation: page={pageId}, inks={inkItems.Count}, capture starting in background");
-
-            // Reading 235 ISFs takes ~4s and OneNote's COM does not parallelize, so the
-            // click must not wait for it. Capture the baseline in the background while
-            // the user draws; EndAnnotation waits for it before comparing.
-            var captureItems = inkItems.Select(x => x.Id).ToList();
-            var captureSnapshot = snapshot;
-            _annotationCaptureTask = System.Threading.Tasks.Task.Run(
-                () => CaptureAnnotationFingerprints(pageId, captureItems, captureSnapshot));
-        }
-
-        /// <summary>
-        /// Background half of BeginAnnotation: records per-stroke fingerprints so strokes
-        /// drawn into an existing InkDrawing can still be told apart.
-        /// </summary>
-        private void CaptureAnnotationFingerprints(string pageId, List<string> objectIds, AnnotationSnapshot snapshot)
-        {
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            int captured = 0;
-            int consecutiveFailures = 0;
-
-            foreach (string objectId in objectIds)
-            {
-                try
-                {
-                    var app = (Application)Activator.CreateInstance(System.Type.GetTypeFromProgID("OneNote.Application"));
-                    try
-                    {
-                        app.GetBinaryPageContent(pageId, objectId, out string isf);
-                        if (!string.IsNullOrEmpty(isf))
-                        {
-                            snapshot.FingerprintsByObjectId[objectId] = InkDashedConverter.GetStrokeFingerprints(isf);
-                            captured++;
-                        }
-                        consecutiveFailures = 0;
-                    }
-                    finally
-                    {
-                        System.Runtime.InteropServices.Marshal.ReleaseComObject(app);
-                    }
-                }
-                catch
-                {
-                    // If the host stops answering (closed, crashed) every remaining read
-                    // would just wait for an RPC timeout, so give up early.
-                    consecutiveFailures++;
-                    if (consecutiveFailures >= 3)
-                    {
-                        Log("BeginAnnotation: background capture aborted, the OneNote host appears to be gone");
-                        break;
-                    }
-                }
-            }
-
-            watch.Stop();
-            Log($"BeginAnnotation: background capture done, {captured}/{objectIds.Count} ink(s) in {watch.ElapsedMilliseconds}ms");
+            Log($"BeginAnnotation: page={pageId}, inks={inkItems.Count}");
         }
 
         private void EndAnnotation()
@@ -1628,30 +1570,6 @@ namespace OneInk
             var snapshot = _annotationSnapshot;
             if (snapshot == null)
                 return;
-
-            // The baseline capture started in BeginAnnotation runs in the background;
-            // wait for it before comparing. Normally it finished while the user drew.
-            var captureTask = _annotationCaptureTask;
-            if (captureTask != null)
-            {
-                var waitWatch = System.Diagnostics.Stopwatch.StartNew();
-                bool finished = false;
-                try { finished = captureTask.Wait(TimeSpan.FromSeconds(30)); }
-                catch { }
-                _annotationCaptureTask = null;
-
-                // If the host vanished the baseline is incomplete; comparing against it
-                // would be misleading, so drop the snapshot and tell the user.
-                if (!finished || captureTask.IsFaulted)
-                {
-                    _annotationSnapshot = null;
-                    InvalidateAnnotationButton();
-                    ShowNoteMessage(Strings.AnnotationHostGone);
-                    return;
-                }
-
-                Log($"EndAnnotation: waited {waitWatch.ElapsedMilliseconds}ms for baseline capture");
-            }
 
             string pageId = OneNoteApplication.Windows.CurrentWindow.CurrentPageId;
             if (!string.Equals(pageId, snapshot.PageId, StringComparison.OrdinalIgnoreCase))
@@ -1671,12 +1589,12 @@ namespace OneInk
             XNamespace ns = docBasic.Root.Name.Namespace;
 
             // Find strokes added since the snapshot. Inks whose lastModifiedTime is
-            // unchanged are skipped without reading their ISF at all.
-            var newIndicesByObject = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
-            var isfByObject = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var strokeCountByObject = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            int totalNew = 0;
-            int skipped = 0;
+            // Strokes drawn during tracking appear as new InkDrawings. Pre-existing inks
+            // that changed are reported but left untouched: without an ISF baseline the
+            // new strokes cannot be told apart, and reading the baseline up front is
+            // exactly what froze the ribbon.
+            var newObjectIds = new List<string>();
+            var modifiedKnown = new List<string>();
 
             foreach (var inkEl in docBasic.Descendants(ns + "InkDrawing"))
             {
@@ -1685,42 +1603,29 @@ namespace OneInk
                     continue;
 
                 string baselineModified;
-                if (snapshot.LastModifiedByObjectId.TryGetValue(objectId, out baselineModified)
-                    && string.Equals(inkEl.Attribute("lastModifiedTime")?.Value ?? "", baselineModified, StringComparison.Ordinal))
+                if (!snapshot.LastModifiedByObjectId.TryGetValue(objectId, out baselineModified))
                 {
-                    skipped++;
+                    newObjectIds.Add(objectId);
                     continue;
                 }
 
-                string isf;
-                try { OneNoteApplication.GetBinaryPageContent(pageId, objectId, out isf); }
-                catch { continue; }
-                if (string.IsNullOrEmpty(isf))
-                    continue;
-
-                List<string> baseline;
-                snapshot.FingerprintsByObjectId.TryGetValue(objectId, out baseline);
-
-                var current = InkDashedConverter.GetStrokeFingerprints(isf);
-                var newIndices = InkDashedConverter.FindNewStrokeIndices(baseline, current);
-                if (newIndices.Count == 0)
-                    continue;
-
-                newIndicesByObject[objectId] = newIndices;
-                isfByObject[objectId] = isf;
-                strokeCountByObject[objectId] = current.Count;
-                totalNew += newIndices.Count;
+                if (!string.Equals(inkEl.Attribute("lastModifiedTime")?.Value ?? "", baselineModified, StringComparison.Ordinal))
+                    modifiedKnown.Add(objectId);
             }
 
-            Log($"EndAnnotation: skipped {skipped} unchanged, {newIndicesByObject.Count} ink(s) changed, {totalNew} new stroke(s)");
+            Log($"EndAnnotation: {newObjectIds.Count} new ink(s), {modifiedKnown.Count} modified ink(s)");
 
-            if (totalNew == 0)
+            if (newObjectIds.Count == 0)
             {
                 _annotationSnapshot = null;
                 InvalidateAnnotationButton();
-                ShowNoteMessage(Strings.AnnotationNothingNew);
+                ShowNoteMessage(modifiedKnown.Count > 0
+                    ? Strings.AnnotationNothingNewButChanged
+                    : Strings.AnnotationNothingNew);
                 return;
             }
+
+            int totalNew = newObjectIds.Count;
 
             DialogResult choice;
             try
@@ -1756,65 +1661,11 @@ namespace OneInk
                 return;
             }
 
-            // Discard the new strokes: a fully-new ink is deleted whole, otherwise the
-            // InkDrawing is rewritten with only the untouched strokes kept.
-            var updatedInkElements = new List<XElement>();
-            var idsToDelete = new List<string>();
-
-            foreach (var kvp in newIndicesByObject)
-            {
-                string objectId = kvp.Key;
-                List<int> indices = kvp.Value;
-
-                if (indices.Count >= strokeCountByObject[objectId])
-                {
-                    idsToDelete.Add(objectId);
-                    continue;
-                }
-
-                string newIsf = InkDashedConverter.RemoveStrokes(isfByObject[objectId], new HashSet<int>(indices));
-                if (newIsf == null)
-                    continue;
-                if (newIsf.Length == 0)
-                {
-                    idsToDelete.Add(objectId);
-                    continue;
-                }
-
-                var inkEl = docBasic.Descendants(ns + "InkDrawing")
-                    .FirstOrDefault(e => e.Attribute("objectID")?.Value == objectId);
-                if (inkEl == null)
-                    continue;
-
-                var posEl = inkEl.Element(ns + "Position");
-                var sizeEl = inkEl.Element(ns + "Size");
-                if (posEl == null || sizeEl == null)
-                    continue;
-
-                updatedInkElements.Add(new XElement(ns + "InkDrawing",
-                    new XAttribute("objectID", objectId),
-                    new XAttribute("lastModifiedTime", inkEl.Attribute("lastModifiedTime")?.Value ?? ""),
-                    new XElement(posEl),
-                    new XElement(sizeEl),
-                    new XElement(ns + "Data", newIsf)
-                ));
-            }
-
-            if (updatedInkElements.Count > 0)
-            {
-                var pageEl = new XElement(ns + "Page",
-                    new XAttribute("ID", pageId)
-                );
-                foreach (var el in updatedInkElements)
-                    pageEl.Add(el);
-
-                OneNoteApplication.UpdatePageContent(new XDocument(pageEl).ToString(SaveOptions.DisableFormatting));
-            }
-
-            DeleteInkObjectsWithProgress(pageId, idsToDelete);
+            // Every new InkDrawing is annotation-only, so it is deleted whole.
+            DeleteInkObjectsWithProgress(pageId, newObjectIds);
 
             _annotationSnapshot = null;
-            Log($"EndAnnotation: discarded {totalNew} stroke(s), rewrote {updatedInkElements.Count} ink(s), deleted {idsToDelete.Count} ink(s)");
+            Log($"EndAnnotation: discarded {totalNew} ink(s)");
             InvalidateAnnotationButton();
         }
 
