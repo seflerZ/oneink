@@ -70,7 +70,10 @@ New-Item -Path $inprocPath -Force | Out-Null
 Set-ItemProperty -Path $inprocPath -Name "(Default)" -Value "mscoree.dll"
 Set-ItemProperty -Path $inprocPath -Name ThreadingModel -Value "Both"
 Set-ItemProperty -Path $inprocPath -Name Class -Value "OneInk.AddIn"
-Set-ItemProperty -Path $inprocPath -Name Assembly -Value "OneInk, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null"
+# Read the real assembly identity from the DLL (do not hardcode the version,
+# which silently breaks COM activation whenever the assembly version changes)
+$asmName = [Reflection.AssemblyName]::GetAssemblyName("$OutputPath\OneInk.dll").FullName
+Set-ItemProperty -Path $inprocPath -Name Assembly -Value $asmName
 Set-ItemProperty -Path $inprocPath -Name RuntimeVersion -Value "v4.0.30319"
 Set-ItemProperty -Path $inprocPath -Name CodeBase -Value "file:///$($OutputPath.Replace('\', '/'))/OneInk.dll"
 
