@@ -1892,6 +1892,7 @@ namespace OneInk
 
             int done = 0;
             int consecutiveFailures = 0;
+            var batchWatch = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 foreach (string objectId in idsToDelete)
@@ -1915,9 +1916,22 @@ namespace OneInk
                     done++;
                     try { progress?.SetProgress(done); } catch { }
 
-                    // Mass deletes stalled the host on ARM64; let the message loop breathe.
+                    // Mass deletes stalled the host on ARM64. Pump the message loop,
+                    // and take a longer pause every ten objects so the host can catch
+                    // up (undo bookkeeping, repaint, background sync).
                     System.Windows.Forms.Application.DoEvents();
-                    System.Threading.Thread.Sleep(15);
+
+                    if (done % 10 == 0)
+                    {
+                        batchWatch.Stop();
+                        Log($"DeleteInkObjectsWithProgress: {done}/{idsToDelete.Count} in {batchWatch.ElapsedMilliseconds}ms (last 10)");
+                        batchWatch.Restart();
+                        System.Threading.Thread.Sleep(300);
+                    }
+                    else
+                    {
+                        System.Threading.Thread.Sleep(50);
+                    }
                 }
             }
             finally
