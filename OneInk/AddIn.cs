@@ -53,6 +53,22 @@ namespace OneInk
             {
                 var timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
                 var logLine = $"[{timestamp}] {message}";
+
+                // Keep the log bounded: rotate to a single ".1" backup at 1 MB,
+                // so the pair never grows past roughly 2 MB.
+                try
+                {
+                    var info = new FileInfo(LogPath);
+                    if (info.Exists && info.Length > 1024 * 1024)
+                    {
+                        var backup = LogPath + ".1";
+                        if (File.Exists(backup))
+                            File.Delete(backup);
+                        File.Move(LogPath, backup);
+                    }
+                }
+                catch { }
+
                 File.AppendAllText(LogPath, logLine + Environment.NewLine);
                 Debug.WriteLine(logLine);
             }
