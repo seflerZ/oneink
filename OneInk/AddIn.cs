@@ -1745,6 +1745,19 @@ namespace OneInk
                 }
             }
 
+            // Page XML is needed to rewrite highlighter ink (Position/Size) before deleting.
+            XDocument docBasic = null;
+            XNamespace ns = null;
+            try
+            {
+                var selSettings = new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Ignore };
+                OneNoteApplication.GetPageContent(pageId, out string xmlBasic, Microsoft.Office.Interop.OneNote.PageInfo.piBasic);
+                using (var reader = System.Xml.XmlReader.Create(new System.IO.StringReader(xmlBasic ?? ""), selSettings))
+                    docBasic = XDocument.Load(reader);
+                ns = docBasic.Root.Name.Namespace;
+            }
+            catch { }
+
             int done = 0;
             int consecutiveFailures = 0;
             int slowStreak = 0;
@@ -1757,6 +1770,11 @@ namespace OneInk
                     var itemWatch = System.Diagnostics.Stopwatch.StartNew();
                     try
                     {
+                        // OneNote crashes when deleting an InkDrawing that contains
+                        // highlighter strokes (a single stroke is enough). Rewrite them
+                        // as normal pen strokes first, then delete.
+                        NeutralizeHighlighterInPlace(pageId, objectId, docBasic, ns);
+
                         OneNoteApplication.DeletePageContent(pageId, objectId);
                         consecutiveFailures = 0;
                         itemWatch.Stop();
@@ -1820,6 +1838,71 @@ namespace OneInk
 
             if (degradedAbort)
                 ShowNoteMessage(string.Format(Strings.DeletePausedHostDegrading, done, idsToDelete.Count));
+        }
+
+        /// <summary>
+        /// Rewrites highlighter strokes (PenTip = Rectangle) in an InkDrawing as normal
+        /// ball-pen strokes and writes the ink back. OneNote crashes on DeletePageContent
+        /// for ink that contains highlighter strokes, even a single one; after this
+        /// rewrite the object deletes normally.
+        /// </summary>
+        private void NeutralizeHighlighterInPlace(string pageId, string objectId, XDocument docBasic, XNamespace ns)
+        {
+            if (docBasic == null || ns == null)
+                return;
+
+            string isf;
+            try { OneNoteApplication.GetBinaryPageContent(pageId, objectId, out isf); }
+            catch { return; }
+            if (string.IsNullOrEmpty(isf))
+                return;
+
+            string fixedIsf = null;
+            try
+            {
+                byte[] raw = Convert.FromBase64String(isf);
+                Microsoft.Ink.Ink ink = InkDashedConverter.LoadIsf(raw, out _);
+                if (ink == null)
+                    return;
+
+                bool changed = false;
+                foreach (Microsoft.Ink.Stroke stroke in ink.Strokes)
+                {
+                    if (stroke.DrawingAttributes.PenTip == Microsoft.Ink.PenTip.Rectangle)
+                    {
+                        stroke.DrawingAttributes.PenTip = Microsoft.Ink.PenTip.Ball;
+                        changed = true;
+                    }
+                }
+
+                if (changed)
+                    fixedIsf = Convert.ToBase64String(ink.Save());
+
+                ink.Dispose();
+            }
+            catch { return; }
+
+            if (fixedIsf == null)
+                return;
+
+            var inkEl = docBasic.Descendants(ns + "InkDrawing")
+                .FirstOrDefault(e => e.Attribute("objectID")?.Value == objectId);
+            var posEl = inkEl?.Element(ns + "Position");
+            var sizeEl = inkEl?.Element(ns + "Size");
+            if (posEl == null || sizeEl == null)
+                return;
+
+            var pageEl = new XElement(ns + "Page",
+                new XAttribute("ID", pageId),
+                new XElement(ns + "InkDrawing",
+                    new XAttribute("objectID", objectId),
+                    new XAttribute("lastModifiedTime", inkEl.Attribute("lastModifiedTime")?.Value ?? ""),
+                    new XElement(posEl),
+                    new XElement(sizeEl),
+                    new XElement(ns + "Data", fixedIsf)
+                ));
+            OneNoteApplication.UpdatePageContent(pageEl.ToString(SaveOptions.DisableFormatting));
+            Log($"Neutralized highlighter ink in {objectId}");
         }
 
         /// <summary>
