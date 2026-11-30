@@ -2000,8 +2000,26 @@ namespace OneInk
         {
             try
             {
-                if (_ribbon != null)
+                if (_ribbon == null)
+                    return;
+
+                // Never invalidate synchronously from inside a ribbon callback: Office
+                // documents that it can leave the ribbon unresponsive. Posting to the
+                // message loop keeps the call off the callback stack but still updates
+                // the button right after the click returns.
+                var ctx = System.Threading.SynchronizationContext.Current;
+                if (ctx != null)
+                {
+                    ctx.Post(_ =>
+                    {
+                        try { _ribbon.InvalidateControl("buttonAnnotation"); }
+                        catch { }
+                    }, null);
+                }
+                else
+                {
                     _ribbon.InvalidateControl("buttonAnnotation");
+                }
             }
             catch { }
         }
