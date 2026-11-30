@@ -1492,6 +1492,12 @@ namespace OneInk
         private AnnotationSnapshot _annotationSnapshot;
         private System.Threading.Tasks.Task _annotationCaptureTask;
 
+        // Deletes pile up in the OneNote host; track how many this session has done
+        // so the user can be warned to restart before the host becomes unstable.
+        private static int _deletedInSession;
+        private static bool _restartHintShown;
+        private const int SessionDeleteWarnThreshold = 80;
+
         private sealed class AnnotationSnapshot
         {
             public string PageId;
@@ -1874,6 +1880,15 @@ namespace OneInk
             if (idsToDelete == null || idsToDelete.Count == 0)
                 return;
 
+            // The OneNote host degrades as deletes accumulate in a session (undo
+            // bookkeeping / memory). Warn once it has seen a lot, so the user can
+            // restart before it crashes mid-delete.
+            if (_deletedInSession >= SessionDeleteWarnThreshold && !_restartHintShown)
+            {
+                _restartHintShown = true;
+                ShowNoteMessage(Strings.RestartOneNoteHint);
+            }
+
             DeleteProgressForm progress = null;
             if (idsToDelete.Count >= 3)
             {
@@ -1942,7 +1957,8 @@ namespace OneInk
                 }
             }
 
-            Log($"DeleteInkObjectsWithProgress: {done}/{idsToDelete.Count} deleted");
+            _deletedInSession += done;
+            Log($"DeleteInkObjectsWithProgress: {done}/{idsToDelete.Count} deleted (session total {_deletedInSession})");
         }
 
         /// <summary>
