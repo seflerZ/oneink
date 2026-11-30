@@ -229,16 +229,13 @@ namespace OneInk
                                    .Where(id => !string.IsNullOrEmpty(id))
                                    .ToList();
 
-                // Step 3: Delete ink by objectId (DeletePageContent is fast)
-                int deletedCount = 0;
-                foreach (var objectId in allInkIds)
-                {
-                    if (hasSelection && !selectedObjectIds.Contains(objectId))
-                        continue;
+                // Step 3: delete the target inks with progress feedback
+                var idsToDelete = hasSelection
+                    ? allInkIds.Where(id => selectedObjectIds.Contains(id)).ToList()
+                    : allInkIds;
 
-                    OneNoteApplication.DeletePageContent(pageId, objectId);
-                    deletedCount++;
-                }
+                int deletedCount = idsToDelete.Count;
+                DeleteInkObjectsWithProgress(pageId, idsToDelete);
 
                 if (deletedCount == 0)
                     MessageBox.Show(hasSelection ? Strings.NoInkStrokesInSelection : Strings.NoInkStrokes);
