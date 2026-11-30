@@ -40,7 +40,16 @@ if ($Mode -eq "Production") {
         New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
     }
     $srcBin = Join-Path (Split-Path $Global:ProjectFile) "bin\$Platform\Release"
-    robocopy $srcBin $OutputPath /MIR /R:3 /W:1
+    $robocopyOutput = robocopy $srcBin $OutputPath /MIR /R:3 /W:1
+    $robocopyCode = $LASTEXITCODE
+    # Robocopy exit codes below 8 mean success (0 = nothing copied, 1 = files copied, ...).
+    # 8 and above are real failures, e.g. 32 = file locked by another process.
+    if ($robocopyCode -ge 8) {
+        Write-Host "[ERROR] robocopy failed with exit code $robocopyCode" -ForegroundColor Red
+        $robocopyOutput | Select-String -Pattern 'ERROR|错误' | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+        Write-Host "Close OneNote and any dllhost.exe hosting the OneInk CLSID, then deploy again." -ForegroundColor Yellow
+        exit 1
+    }
     # Set Everyone read permissions
     cmd /c "icacls `"$OutputPath`" /grant Everyone:(OI)(CI)RX /T"
     Write-Host "[OK]" -ForegroundColor Green

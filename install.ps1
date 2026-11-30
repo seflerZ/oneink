@@ -37,7 +37,28 @@ if (-not (Test-Path $OutputPath)) {
     New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
 }
 $srcBin = Split-Path $SourceDll
-robocopy $srcBin $OutputPath /MIR /R:3 /W:1 | Out-Null
+$robocopyOutput = robocopy $srcBin $OutputPath /MIR /R:3 /W:1
+$robocopyCode = $LASTEXITCODE
+# Robocopy exit codes below 8 mean success (0 = nothing copied, 1 = files copied, ...).
+# 8 and above are real failures, e.g. 32 = file locked by another process.
+if ($robocopyCode -ge 8) {
+    Write-Host "[ERROR] robocopy failed with exit code $robocopyCode" -ForegroundColor Red
+    $robocopyOutput | Select-String -Pattern 'ERROR|错误' | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    Write-Host ""
+    Write-Host "The files were NOT copied. Common cause: OneNote or a COM surrogate" -ForegroundColor Yellow
+    Write-Host "(dllhost.exe hosting the OneInk CLSID) still holds OneInk.dll open." -ForegroundColor Yellow
+    Write-Host "Close OneNote, then end that dllhost.exe and run this script again." -ForegroundColor Yellow
+    exit 1
+}
+# Verify the deployed DLL actually matches the source (guards against a partial copy)
+$srcHash = (Get-FileHash $SourceDll -Algorithm SHA256).Hash
+$dstHash = (Get-FileHash "$OutputPath\OneInk.dll" -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+if ($srcHash -ne $dstHash) {
+    Write-Host "[ERROR] Deployed OneInk.dll does not match the source DLL" -ForegroundColor Red
+    Write-Host "  source: $srcHash" -ForegroundColor Red
+    Write-Host "  target: $dstHash" -ForegroundColor Red
+    exit 1
+}
 # Set Everyone read permissions
 cmd /c "icacls `"$OutputPath`" /grant Everyone:(OI)(CI)RX /T" 2>$null
 Write-Host "[OK]" -ForegroundColor Green
