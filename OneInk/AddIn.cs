@@ -1863,17 +1863,26 @@ namespace OneInk
                 byte[] raw = Convert.FromBase64String(isf);
                 Microsoft.Ink.Ink ink = InkDashedConverter.LoadIsf(raw, out _);
                 if (ink == null)
+                {
+                    Log($"Delete-prep {objectId}: isf={isf.Length}B, ISF unparsable");
                     return;
+                }
 
+                int highlighterCount = 0;
                 bool changed = false;
                 foreach (Microsoft.Ink.Stroke stroke in ink.Strokes)
                 {
                     if (stroke.DrawingAttributes.PenTip == Microsoft.Ink.PenTip.Rectangle)
                     {
                         stroke.DrawingAttributes.PenTip = Microsoft.Ink.PenTip.Ball;
+                        highlighterCount++;
                         changed = true;
                     }
                 }
+
+                // Diagnostic: if OneNote dies right after this line, the last Delete-prep
+                // entry identifies the object that killed it.
+                Log($"Delete-prep {objectId}: isf={isf.Length}B, strokes={ink.Strokes.Count}, highlighter={highlighterCount}");
 
                 if (changed)
                     fixedIsf = Convert.ToBase64String(ink.Save());
