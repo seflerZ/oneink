@@ -21,3 +21,6 @@ UpgradeLog.htm
 OneInk-v1.0.0-win64/
 
 .claude
+
+# Local session board data
+.memex/

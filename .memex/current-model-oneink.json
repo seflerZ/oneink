@@ -1,7 +1,0 @@
-{
-  "level": "simple",
-  "model": "deepseek-flash[1m]",
-  "pid": 11696,
-  "mode": "interactive",
-  "contextLimit": 1000000
-}
