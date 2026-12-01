@@ -1745,19 +1745,6 @@ namespace OneInk
                 }
             }
 
-            // Page XML is needed to rewrite highlighter ink (Position/Size) before deleting.
-            XDocument docBasic = null;
-            XNamespace ns = null;
-            try
-            {
-                var selSettings = new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Ignore };
-                OneNoteApplication.GetPageContent(pageId, out string xmlBasic, Microsoft.Office.Interop.OneNote.PageInfo.piBasic);
-                using (var reader = System.Xml.XmlReader.Create(new System.IO.StringReader(xmlBasic ?? ""), selSettings))
-                    docBasic = XDocument.Load(reader);
-                ns = docBasic.Root.Name.Namespace;
-            }
-            catch { }
-
             int done = 0;
             int consecutiveFailures = 0;
             int slowStreak = 0;
@@ -1770,10 +1757,7 @@ namespace OneInk
                     var itemWatch = System.Diagnostics.Stopwatch.StartNew();
                     try
                     {
-                        // OneNote crashes when deleting an InkDrawing that contains
-                        // highlighter strokes (a single stroke is enough). Rewrite them
-                        // as normal pen strokes first, then delete.
-                        NeutralizeHighlighterInPlace(pageId, objectId, docBasic, ns);
+                        LogInkStatsBeforeDelete(pageId, objectId);
 
                         // force=true skips OneNote's unknown-data check. Deleting the same
                         // object from the UI works while the automation call crashes, so
@@ -1844,23 +1828,18 @@ namespace OneInk
         }
 
         /// <summary>
-        /// Rewrites highlighter strokes (PenTip = Rectangle) in an InkDrawing as normal
-        /// ball-pen strokes and writes the ink back. OneNote crashes on DeletePageContent
-        /// for ink that contains highlighter strokes, even a single one; after this
-        /// rewrite the object deletes normally.
+        /// Logs per-object ink stats before deleting. Deletion itself relies on
+        /// force=true; if OneNote still dies, the last Delete-prep line identifies
+        /// the object responsible.
         /// </summary>
-        private void NeutralizeHighlighterInPlace(string pageId, string objectId, XDocument docBasic, XNamespace ns)
+        private void LogInkStatsBeforeDelete(string pageId, string objectId)
         {
-            if (docBasic == null || ns == null)
-                return;
-
             string isf;
             try { OneNoteApplication.GetBinaryPageContent(pageId, objectId, out isf); }
             catch { return; }
             if (string.IsNullOrEmpty(isf))
                 return;
 
-            string fixedIsf = null;
             try
             {
                 byte[] raw = Convert.FromBase64String(isf);
@@ -1872,49 +1851,16 @@ namespace OneInk
                 }
 
                 int highlighterCount = 0;
-                bool changed = false;
                 foreach (Microsoft.Ink.Stroke stroke in ink.Strokes)
                 {
                     if (stroke.DrawingAttributes.PenTip == Microsoft.Ink.PenTip.Rectangle)
-                    {
-                        stroke.DrawingAttributes.PenTip = Microsoft.Ink.PenTip.Ball;
                         highlighterCount++;
-                        changed = true;
-                    }
                 }
 
-                // Diagnostic: if OneNote dies right after this line, the last Delete-prep
-                // entry identifies the object that killed it.
                 Log($"Delete-prep {objectId}: isf={isf.Length}B, strokes={ink.Strokes.Count}, highlighter={highlighterCount}");
-
-                if (changed)
-                    fixedIsf = Convert.ToBase64String(ink.Save());
-
                 ink.Dispose();
             }
-            catch { return; }
-
-            if (fixedIsf == null)
-                return;
-
-            var inkEl = docBasic.Descendants(ns + "InkDrawing")
-                .FirstOrDefault(e => e.Attribute("objectID")?.Value == objectId);
-            var posEl = inkEl?.Element(ns + "Position");
-            var sizeEl = inkEl?.Element(ns + "Size");
-            if (posEl == null || sizeEl == null)
-                return;
-
-            var pageEl = new XElement(ns + "Page",
-                new XAttribute("ID", pageId),
-                new XElement(ns + "InkDrawing",
-                    new XAttribute("objectID", objectId),
-                    new XAttribute("lastModifiedTime", inkEl.Attribute("lastModifiedTime")?.Value ?? ""),
-                    new XElement(posEl),
-                    new XElement(sizeEl),
-                    new XElement(ns + "Data", fixedIsf)
-                ));
-            OneNoteApplication.UpdatePageContent(pageEl.ToString(SaveOptions.DisableFormatting));
-            Log($"Neutralized highlighter ink in {objectId}");
+            catch { }
         }
 
         /// <summary>
