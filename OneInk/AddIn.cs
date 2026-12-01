@@ -1745,6 +1745,19 @@ namespace OneInk
                 }
             }
 
+            // Page XML provides Position/Size when rewriting ink before deletion.
+            XDocument docBasic = null;
+            XNamespace ns = null;
+            try
+            {
+                var selSettings = new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Ignore };
+                OneNoteApplication.GetPageContent(pageId, out string xmlBasic, Microsoft.Office.Interop.OneNote.PageInfo.piBasic);
+                using (var reader = System.Xml.XmlReader.Create(new System.IO.StringReader(xmlBasic ?? ""), selSettings))
+                    docBasic = XDocument.Load(reader);
+                ns = docBasic.Root.Name.Namespace;
+            }
+            catch { }
+
             int done = 0;
             int consecutiveFailures = 0;
             int slowStreak = 0;
@@ -1757,7 +1770,7 @@ namespace OneInk
                     var itemWatch = System.Diagnostics.Stopwatch.StartNew();
                     try
                     {
-                        LogInkStatsBeforeDelete(pageId, objectId);
+                        PrepareInkForDelete(pageId, objectId, docBasic, ns);
 
                         // force=true skips OneNote's unknown-data check. Deleting the same
                         // object from the UI works while the automation call crashes, so
@@ -1828,11 +1841,12 @@ namespace OneInk
         }
 
         /// <summary>
-        /// Logs per-object ink stats before deleting. Deletion itself relies on
-        /// force=true; if OneNote still dies, the last Delete-prep line identifies
-        /// the object responsible.
+        /// Prepares an object for deletion: logs its ink stats, then round-trips the
+        /// ISF through Microsoft.Ink and writes the canonical form back. OneNote
+        /// sometimes crashes on DeletePageContent for ISF it will not accept; a
+        /// re-serialization gives it data it produced itself.
         /// </summary>
-        private void LogInkStatsBeforeDelete(string pageId, string objectId)
+        private void PrepareInkForDelete(string pageId, string objectId, XDocument docBasic, XNamespace ns)
         {
             string isf;
             try { OneNoteApplication.GetBinaryPageContent(pageId, objectId, out isf); }
@@ -1840,6 +1854,7 @@ namespace OneInk
             if (string.IsNullOrEmpty(isf))
                 return;
 
+            string cleanIsf = null;
             try
             {
                 byte[] raw = Convert.FromBase64String(isf);
@@ -1858,7 +1873,35 @@ namespace OneInk
                 }
 
                 Log($"Delete-prep {objectId}: isf={isf.Length}B, strokes={ink.Strokes.Count}, highlighter={highlighterCount}");
+
+                cleanIsf = Convert.ToBase64String(ink.Save());
                 ink.Dispose();
+            }
+            catch { return; }
+
+            if (docBasic == null || ns == null || cleanIsf == null)
+                return;
+
+            try
+            {
+                var inkEl = docBasic.Descendants(ns + "InkDrawing")
+                    .FirstOrDefault(e => e.Attribute("objectID")?.Value == objectId);
+                var posEl = inkEl?.Element(ns + "Position");
+                var sizeEl = inkEl?.Element(ns + "Size");
+                if (posEl == null || sizeEl == null)
+                    return;
+
+                var pageEl = new XElement(ns + "Page",
+                    new XAttribute("ID", pageId),
+                    new XElement(ns + "InkDrawing",
+                        new XAttribute("objectID", objectId),
+                        new XAttribute("lastModifiedTime", inkEl.Attribute("lastModifiedTime")?.Value ?? ""),
+                        new XElement(posEl),
+                        new XElement(sizeEl),
+                        new XElement(ns + "Data", cleanIsf)
+                    ));
+                OneNoteApplication.UpdatePageContent(pageEl.ToString(SaveOptions.DisableFormatting));
+                Log($"Reserialized ink for {objectId}");
             }
             catch { }
         }
