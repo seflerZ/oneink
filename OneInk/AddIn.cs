@@ -1758,6 +1758,10 @@ namespace OneInk
             }
             catch { }
 
+            // Phase 1: re-import every target object in batches (one UpdatePageContent
+            // per 25 objects) so DeletePageContent sees data OneNote just persisted.
+            PrepareInksForDelete(pageId, idsToDelete, docBasic, ns);
+
             int done = 0;
             int consecutiveFailures = 0;
             int slowStreak = 0;
@@ -1770,11 +1774,6 @@ namespace OneInk
                     var itemWatch = System.Diagnostics.Stopwatch.StartNew();
                     try
                     {
-                        PrepareInkForDelete(pageId, objectId, docBasic, ns);
-
-                        // force=true skips OneNote's unknown-data check. Deleting the same
-                        // object from the UI works while the automation call crashes, so
-                        // this is the documented switch that bypasses that check.
                         OneNoteApplication.DeletePageContent(pageId, objectId, System.DateTime.MinValue, true);
                         consecutiveFailures = 0;
                         itemWatch.Stop();
@@ -1841,69 +1840,82 @@ namespace OneInk
         }
 
         /// <summary>
-        /// Prepares an object for deletion: logs its ink stats, then round-trips the
-        /// ISF through Microsoft.Ink and writes the canonical form back. OneNote
-        /// sometimes crashes on DeletePageContent for ISF it will not accept; a
-        /// re-serialization gives it data it produced itself.
+        /// Phase 1 of deletion: round-trip every target object's ISF through Microsoft.Ink
+        /// and write the canonical form back in batches of 25. OneNote then deletes data
+        /// it just persisted itself, which avoids the DeletePageContent crash. Batching
+        /// keeps the cost near a single UpdatePageContent per 25 objects.
         /// </summary>
-        private void PrepareInkForDelete(string pageId, string objectId, XDocument docBasic, XNamespace ns)
+        private void PrepareInksForDelete(string pageId, List<string> idsToDelete, XDocument docBasic, XNamespace ns)
         {
-            string isf;
-            try { OneNoteApplication.GetBinaryPageContent(pageId, objectId, out isf); }
-            catch { return; }
-            if (string.IsNullOrEmpty(isf))
+            if (docBasic == null || ns == null || idsToDelete == null || idsToDelete.Count == 0)
                 return;
 
-            string cleanIsf = null;
-            try
+            var rewritten = new List<XElement>();
+
+            foreach (string objectId in idsToDelete)
             {
-                byte[] raw = Convert.FromBase64String(isf);
-                Microsoft.Ink.Ink ink = InkDashedConverter.LoadIsf(raw, out _);
-                if (ink == null)
+                try
                 {
-                    Log($"Delete-prep {objectId}: isf={isf.Length}B, ISF unparsable");
-                    return;
-                }
+                    OneNoteApplication.GetBinaryPageContent(pageId, objectId, out string isf);
+                    if (string.IsNullOrEmpty(isf))
+                        continue;
 
-                int highlighterCount = 0;
-                foreach (Microsoft.Ink.Stroke stroke in ink.Strokes)
-                {
-                    if (stroke.DrawingAttributes.PenTip == Microsoft.Ink.PenTip.Rectangle)
-                        highlighterCount++;
-                }
+                    byte[] raw = Convert.FromBase64String(isf);
+                    Microsoft.Ink.Ink ink = InkDashedConverter.LoadIsf(raw, out _);
+                    if (ink == null)
+                    {
+                        Log($"Delete-prep {objectId}: isf={isf.Length}B, ISF unparsable");
+                        continue;
+                    }
 
-                Log($"Delete-prep {objectId}: isf={isf.Length}B, strokes={ink.Strokes.Count}, highlighter={highlighterCount}");
+                    int highlighterCount = 0;
+                    foreach (Microsoft.Ink.Stroke stroke in ink.Strokes)
+                    {
+                        if (stroke.DrawingAttributes.PenTip == Microsoft.Ink.PenTip.Rectangle)
+                            highlighterCount++;
+                    }
+                    Log($"Delete-prep {objectId}: isf={isf.Length}B, strokes={ink.Strokes.Count}, highlighter={highlighterCount}");
 
-                cleanIsf = Convert.ToBase64String(ink.Save());
-                ink.Dispose();
-            }
-            catch { return; }
+                    string cleanIsf = Convert.ToBase64String(ink.Save());
+                    ink.Dispose();
 
-            if (docBasic == null || ns == null || cleanIsf == null)
-                return;
+                    var inkEl = docBasic.Descendants(ns + "InkDrawing")
+                        .FirstOrDefault(e => e.Attribute("objectID")?.Value == objectId);
+                    var posEl = inkEl?.Element(ns + "Position");
+                    var sizeEl = inkEl?.Element(ns + "Size");
+                    if (posEl == null || sizeEl == null)
+                        continue;
 
-            try
-            {
-                var inkEl = docBasic.Descendants(ns + "InkDrawing")
-                    .FirstOrDefault(e => e.Attribute("objectID")?.Value == objectId);
-                var posEl = inkEl?.Element(ns + "Position");
-                var sizeEl = inkEl?.Element(ns + "Size");
-                if (posEl == null || sizeEl == null)
-                    return;
-
-                var pageEl = new XElement(ns + "Page",
-                    new XAttribute("ID", pageId),
-                    new XElement(ns + "InkDrawing",
+                    rewritten.Add(new XElement(ns + "InkDrawing",
                         new XAttribute("objectID", objectId),
                         new XAttribute("lastModifiedTime", inkEl.Attribute("lastModifiedTime")?.Value ?? ""),
                         new XElement(posEl),
                         new XElement(sizeEl),
                         new XElement(ns + "Data", cleanIsf)
                     ));
-                OneNoteApplication.UpdatePageContent(pageEl.ToString(SaveOptions.DisableFormatting));
-                Log($"Reserialized ink for {objectId}");
+                }
+                catch { }
             }
-            catch { }
+
+            int written = 0;
+            for (int i = 0; i < rewritten.Count; i += 25)
+            {
+                try
+                {
+                    var pageEl = new XElement(ns + "Page", new XAttribute("ID", pageId));
+                    foreach (var el in rewritten.Skip(i).Take(25))
+                        pageEl.Add(el);
+
+                    OneNoteApplication.UpdatePageContent(pageEl.ToString(SaveOptions.DisableFormatting));
+                    written += Math.Min(25, rewritten.Count - i);
+                }
+                catch (Exception ex)
+                {
+                    Log($"PrepareInksForDelete: batch update failed at offset {i}: {ex.Message}");
+                }
+            }
+
+            Log($"PrepareInksForDelete: rewrote {written}/{idsToDelete.Count} ink(s) in {((rewritten.Count + 24) / 25)} batch(es)");
         }
 
         /// <summary>
