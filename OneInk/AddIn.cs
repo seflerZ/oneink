@@ -1775,7 +1775,10 @@ namespace OneInk
                         // as normal pen strokes first, then delete.
                         NeutralizeHighlighterInPlace(pageId, objectId, docBasic, ns);
 
-                        OneNoteApplication.DeletePageContent(pageId, objectId);
+                        // force=true skips OneNote's unknown-data check. Deleting the same
+                        // object from the UI works while the automation call crashes, so
+                        // this is the documented switch that bypasses that check.
+                        OneNoteApplication.DeletePageContent(pageId, objectId, System.DateTime.MinValue, true);
                         consecutiveFailures = 0;
                         itemWatch.Stop();
                         done++;   // only count actual successes
